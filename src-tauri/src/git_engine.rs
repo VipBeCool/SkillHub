@@ -80,11 +80,10 @@ pub(crate) fn is_non_retryable_git_error(raw: &str) -> bool {
         || lower.contains("remote branch") && lower.contains("not found in upstream")
 }
 
-/// 经过实测在无 VPN 中国大陆环境下稳定可用的 GitHub 加速镜像前缀（支持 Git Smart-HTTP 与 ZIP archive）
+/// 经过实测在无 VPN 中国大陆环境下稳定快速的 GitHub 加速镜像前缀（移除实测耗时 30s+ 的慢速节点）
 const GITHUB_MIRROR_PREFIXES: &[(&str, &str)] = &[
     ("gh-proxy.com", "https://gh-proxy.com/https://github.com"),
     ("ghfast.top", "https://ghfast.top/https://github.com"),
-    ("ghproxy.net", "https://ghproxy.net/https://github.com"),
 ];
 
 #[derive(Clone, serde::Serialize)]
@@ -105,8 +104,8 @@ pub fn format_git_error(raw_stderr: &str) -> String {
         format!("仓库不存在或无权访问，请检查仓库链接是否正确 (详细信息: {})", raw)
     } else if lower.contains("already exists") {
         format!("本地目标目录已存在，请重命名或选择其他位置 (详细信息: {})", raw)
-    } else if lower.contains("failed to connect") || lower.contains("connection timed out") || lower.contains("could not resolve host") || lower.contains("http2 framing layer") {
-        format!("连接 GitHub 失败（已尝试代理、直连及源码包备用通道），请检查网络或代理设置 (详细信息: {})", raw)
+    } else if lower.contains("failed to connect") || lower.contains("connection timed out") || lower.contains("operation timed out") || lower.contains("could not resolve host") || lower.contains("http2 framing layer") || lower.contains("同步连接超时") || lower.contains("low speed") {
+        format!("连接 GitHub 超时或受阻（已自动尝试代理与加速镜像），请检查网络或代理设置 (详细信息: {})", raw)
     } else if lower.contains("connection reset") || lower.contains("ssl_error") || lower.contains("openssl ssl_read") {
         format!("网络连接被重置，建议检查代理配置或稍后重试 (详细信息: {})", raw)
     } else if raw.is_empty() {
@@ -415,13 +414,13 @@ async fn run_git_clone_attempt(
     let mut cmd = Command::new("git");
     // 核心优化：
     // 1. 强制 HTTP/1.1，解决 Clash Verge / Antify / Surge 等代理下的 `Error in the HTTP2 framing layer`
-    // 2. 缩短连接超时与低速检测时间，告别默认 75 秒盲等
+    // 2. 通过 lowSpeedLimit/lowSpeedTime 快速熔断死连接（注：git 并不支持 http.connectTimeout）
     // 3. 增大 postBuffer 防止大包中断
+    let low_speed_time = connect_timeout_secs.clamp(8, 15);
     cmd.arg("-c").arg("http.version=HTTP/1.1")
         .arg("-c").arg("http.postBuffer=524288000")
-        .arg("-c").arg(format!("http.connectTimeout={}", connect_timeout_secs))
         .arg("-c").arg("http.lowSpeedLimit=1000")
-        .arg("-c").arg("http.lowSpeedTime=15");
+        .arg("-c").arg(format!("http.lowSpeedTime={}", low_speed_time));
 
     if let Some(p) = proxy {
         cmd.arg("-c").arg(format!("http.proxy={}", p))
@@ -686,16 +685,81 @@ fn write_zip_sync_meta(repo_path: &Path, meta: &ZipSyncMeta) {
     }
 }
 
-/// 解析 Git Smart-HTTP `info/refs?service=git-upload-pack` 响应中的目标分支或 HEAD 的 40 位 Commit SHA
+/// 探测得到的当前最优可用 GitHub 通道（供随后的增量 fetch 直接复用，避免多通道盲目试错超时）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FastGitChannel {
+    OfficialProxy(String),
+    OfficialDirect,
+    Mirror(&'static str),
+}
+
+/// 极速预检返回的远端头部信息（~500 字节 info/refs 解析）
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteHeadProbe {
+    pub commit_sha: String,
+    /// 远端 HEAD 指向的默认分支名（来自 symref=HEAD:refs/heads/<name>）
+    pub default_branch: Option<String>,
+    /// 本次实际命中匹配的远端分支名（若请求分支在远端已改名则自动回退到 default_branch）
+    pub resolved_branch: Option<String>,
+    pub channel: FastGitChannel,
+}
+
+/// 进程级复用的无代理直连 HTTP 客户端（共享 HTTP/1.1 Keep-Alive 连接池，并发检查几十个仓库无需重复 TLS 握手）
+static PROBE_DIRECT_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+/// 进程级按代理地址缓存的代理 HTTP 客户端
+static PROBE_PROXY_CLIENT_CACHE: OnceLock<StdMutex<Option<(String, reqwest::Client)>>> = OnceLock::new();
+
+fn get_probe_direct_client() -> Option<reqwest::Client> {
+    PROBE_DIRECT_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .http1_only()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(8))
+                .user_agent("git/2.43.0")
+                .build()
+                .ok()
+        })
+        .clone()
+}
+
+fn get_probe_proxy_client(proxy_str: &str) -> Option<reqwest::Client> {
+    let cache = PROBE_PROXY_CLIENT_CACHE.get_or_init(|| StdMutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref key, ref client)) = *guard {
+            if key == proxy_str {
+                return Some(client.clone());
+            }
+        }
+    }
+    let proxy = reqwest::Proxy::all(proxy_str).ok()?;
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .proxy(proxy)
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(8))
+        .user_agent("git/2.43.0")
+        .build()
+        .ok()?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((proxy_str.to_string(), client.clone()));
+    }
+    Some(client)
+}
+
+/// 解析 Git Smart-HTTP `info/refs?service=git-upload-pack` 响应中的目标分支/HEAD 的 40 位 Commit SHA、默认分支名与实际命中的分支名
 /// 该接口仅几百字节，且不受 GitHub REST API 60次/小时 限额约束
-fn parse_git_info_refs_head_sha(body: &str, branch: Option<&str>) -> Option<String> {
-    let target_ref = branch
-        .map(|b| b.trim())
-        .filter(|b| !b.is_empty())
-        .map(|b| format!("refs/heads/{}", b));
+fn parse_git_info_refs_head(
+    body: &str,
+    branch: Option<&str>,
+) -> Option<(String, Option<String>, Option<String>)> {
+    let clean_branch = branch.map(|b| b.trim()).filter(|b| !b.is_empty());
+    let target_ref = clean_branch.map(|b| format!("refs/heads/{}", b));
 
     let mut head_sha: Option<String> = None;
     let mut branch_sha: Option<String> = None;
+    let mut default_branch: Option<String> = None;
 
     for raw_line in body.lines() {
         // 剥离 pkt-line 4 位十六进制长度前缀（如 "003f<sha> refs/heads/main" 或 "00000159<sha> HEAD\0..."）
@@ -719,11 +783,33 @@ fn parse_git_info_refs_head_sha(body: &str, branch: Option<&str>) -> Option<Stri
             continue;
         }
         let rest = &line[41..];
-        // HEAD 行后面通常带有 `\0` 能力列表，只取 ref 名称部分
-        let ref_name = rest.split(['\0', ' ']).next().unwrap_or("").trim();
+        // HEAD 行后面通常带有 `\0` 能力列表（含 symref=HEAD:refs/heads/main），分别提取 ref 名称与 symref
+        let mut nul_parts = rest.splitn(2, '\0');
+        let ref_name = nul_parts
+            .next()
+            .unwrap_or("")
+            .split(' ')
+            .next()
+            .unwrap_or("")
+            .trim();
 
-        if ref_name == "HEAD" && head_sha.is_none() {
-            head_sha = Some(sha_part.to_lowercase());
+        if ref_name == "HEAD" {
+            if head_sha.is_none() {
+                head_sha = Some(sha_part.to_lowercase());
+            }
+            if default_branch.is_none() {
+                if let Some(caps) = nul_parts.next() {
+                    for cap in caps.split_whitespace() {
+                        if let Some(sym) = cap.strip_prefix("symref=HEAD:refs/heads/") {
+                            let b = sym.trim();
+                            if !b.is_empty() {
+                                default_branch = Some(b.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Some(ref want) = target_ref {
             if ref_name == want {
@@ -733,7 +819,94 @@ fn parse_git_info_refs_head_sha(body: &str, branch: Option<&str>) -> Option<Stri
         }
     }
 
-    branch_sha.or(head_sha)
+    if let Some(sha) = branch_sha {
+        Some((sha, default_branch, clean_branch.map(|b| b.to_string())))
+    } else {
+        head_sha.map(|sha| {
+            let resolved = default_branch.clone();
+            (sha, default_branch, resolved)
+        })
+    }
+}
+
+#[cfg(test)]
+fn parse_git_info_refs_head_sha(body: &str, branch: Option<&str>) -> Option<String> {
+    parse_git_info_refs_head(body, branch).map(|(sha, _, _)| sha)
+}
+
+async fn probe_single_info_refs(
+    client: &reqwest::Client,
+    url: &str,
+    branch: Option<&str>,
+) -> Option<(String, Option<String>, Option<String>)> {
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    parse_git_info_refs_head(&text, branch)
+}
+
+/// 极轻量探测远端 GitHub 仓库当前 HEAD / 指定分支的 Commit SHA 以及最优可用通道（~500 字节，复用连接池，零 API 配额）
+pub(crate) async fn probe_remote_head_info(
+    owner: &str,
+    repo: &str,
+    branch: Option<&str>,
+    system_proxy: Option<&str>,
+) -> Option<RemoteHeadProbe> {
+    let official_url = format!(
+        "https://github.com/{}/{}.git/info/refs?service=git-upload-pack",
+        owner, repo
+    );
+    let direct_client = get_probe_direct_client()?;
+
+    // 1. 有系统代理时优先经代理检查官方源（仅 ~500 字节且复用 Keep-Alive 连接）
+    if let Some(proxy_str) = system_proxy {
+        if let Some(proxy_client) = get_probe_proxy_client(proxy_str) {
+            if let Some((sha, default_branch, resolved_branch)) =
+                probe_single_info_refs(&proxy_client, &official_url, branch).await
+            {
+                return Some(RemoteHeadProbe {
+                    commit_sha: sha,
+                    default_branch,
+                    resolved_branch,
+                    channel: FastGitChannel::OfficialProxy(proxy_str.to_string()),
+                });
+            }
+        }
+    }
+
+    // 2. 尝试国内高速镜像（无代理环境首选；有代理但代理偶发抽风时快速切换，避免直连 github.com 黑洞干等）
+    for (_, prefix) in GITHUB_MIRROR_PREFIXES {
+        let mirror_url = format!(
+            "{}/{}/{}.git/info/refs?service=git-upload-pack",
+            prefix, owner, repo
+        );
+        if let Some((sha, default_branch, resolved_branch)) =
+            probe_single_info_refs(&direct_client, &mirror_url, branch).await
+        {
+            return Some(RemoteHeadProbe {
+                commit_sha: sha,
+                default_branch,
+                resolved_branch,
+                channel: FastGitChannel::Mirror(prefix),
+            });
+        }
+    }
+
+    // 3. 最后尝试直连官方（兼容海外网络、TUN 透明代理或镜像整体波动场景）
+    if let Some((sha, default_branch, resolved_branch)) =
+        probe_single_info_refs(&direct_client, &official_url, branch).await
+    {
+        return Some(RemoteHeadProbe {
+            commit_sha: sha,
+            default_branch,
+            resolved_branch,
+            channel: FastGitChannel::OfficialDirect,
+        });
+    }
+
+    None
 }
 
 /// 极轻量获取远端 GitHub 仓库当前 HEAD / 指定分支的 Commit SHA（仅 ~500 字节，零 ZIP 流量、零 GitHub API 配额）
@@ -743,87 +916,9 @@ pub(crate) async fn fetch_remote_head_sha(
     branch: Option<&str>,
     system_proxy: Option<&str>,
 ) -> Option<String> {
-    let official_url = format!(
-        "https://github.com/{}/{}.git/info/refs?service=git-upload-pack",
-        owner, repo
-    );
-    let mirror_urls: Vec<String> = GITHUB_MIRROR_PREFIXES
-        .iter()
-        .map(|(_, prefix)| {
-            format!("{}/{}/{}.git/info/refs?service=git-upload-pack", prefix, owner, repo)
-        })
-        .collect();
-
-    let direct_client = reqwest::Client::builder()
-        .http1_only()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(10))
-        .user_agent("git/2.43.0")
-        .build()
-        .ok()?;
-
-    // 1. 有系统代理时优先经代理检查（仅几百字节）
-    if let Some(proxy_str) = system_proxy {
-        if let Ok(proxy) = reqwest::Proxy::all(proxy_str) {
-            if let Ok(proxy_client) = reqwest::Client::builder()
-                .http1_only()
-                .proxy(proxy)
-                .connect_timeout(Duration::from_secs(6))
-                .timeout(Duration::from_secs(10))
-                .user_agent("git/2.43.0")
-                .build()
-            {
-                if let Ok(resp) = proxy_client.get(&official_url).send().await {
-                    if resp.status().is_success() {
-                        if let Ok(text) = resp.text().await {
-                            if let Some(sha) = parse_git_info_refs_head_sha(&text, branch) {
-                                return Some(sha);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // 代理失败尝试快速直连
-        if let Ok(resp) = direct_client.get(&official_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(text) = resp.text().await {
-                    if let Some(sha) = parse_git_info_refs_head_sha(&text, branch) {
-                        return Some(sha);
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. 尝试国内镜像（无代理环境首选，有代理环境兜底）
-    for mirror_url in &mirror_urls {
-        if let Ok(resp) = direct_client.get(mirror_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(text) = resp.text().await {
-                    if let Some(sha) = parse_git_info_refs_head_sha(&text, branch) {
-                        return Some(sha);
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. 无代理且镜像都失败时最后尝试直连官方
-    if system_proxy.is_none() {
-        if let Ok(resp) = direct_client.get(&official_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(text) = resp.text().await {
-                    if let Some(sha) = parse_git_info_refs_head_sha(&text, branch) {
-                        return Some(sha);
-                    }
-                }
-            }
-        }
-    }
-
-    None
+    probe_remote_head_info(owner, repo, branch, system_proxy)
+        .await
+        .map(|p| p.commit_sha)
 }
 
 enum ZipFetchResult {
@@ -1444,13 +1539,151 @@ pub fn read_remote_url_from_git_config(repo_path: &Path) -> Option<String> {
     None
 }
 
-async fn run_git_pull_attempt(repo_path: &Path, proxy: Option<&str>, connect_timeout_secs: u64) -> Result<String, String> {
+/// 使用 libgit2 零子进程读取本地仓库当前 HEAD 的 40 位 Commit SHA（兼容 loose refs / packed-refs / detached HEAD）
+fn read_local_git_head_sha(repo_path: &Path) -> Option<String> {
+    let repo = Repository::open(repo_path).ok()?;
+    let head = repo.head().ok()?;
+    let commit = head.peel_to_commit().ok()?;
+    Some(commit.id().to_string().to_lowercase())
+}
+
+/// 判断本地仓库是否为浅克隆（`.git/shallow` 存在）
+fn is_shallow_git_repo(repo_path: &Path) -> bool {
+    repo_path.join(".git").join("shallow").exists()
+}
+
+/// 判断错误是否表明本地 `.git` 元数据或对象库已损坏，可通过安全浅克隆原地重建修复
+fn is_local_git_corruption_error(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    lower.contains("bad object")
+        || lower.contains("corrupt")
+        || lower.contains("shallow file has changed")
+        || lower.contains("not our ref")
+        || lower.contains("unable to read tree")
+        || lower.contains("missing object")
+        || lower.contains("loose object")
+        || lower.contains("packfile")
+        || lower.contains("not a git repository")
+        || lower.contains("invalid object name")
+        || lower.contains("did not send all necessary objects")
+}
+
+/// 判断错误是否由本地未提交修改/未跟踪文件阻塞合并导致
+fn is_working_tree_conflict_error(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    lower.contains("would be overwritten")
+        || lower.contains("local changes")
+        || lower.contains("untracked working tree files")
+        || lower.contains("unmerged files")
+        || lower.contains("needs merge")
+        || lower.contains("cannot merge because you have unmerged files")
+}
+
+/// 判断错误是否由历史分叉、上游 force-push、浅克隆截断或游离 HEAD 导致无法 fast-forward
+fn is_diverged_history_error(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    lower.contains("not possible to fast-forward")
+        || lower.contains("divergent branches")
+        || lower.contains("unrelated histories")
+        || lower.contains("not currently on a branch")
+        || lower.contains("non-fast-forward")
+        || lower.contains("no common commits")
+}
+
+/// 判断是否因指定的远端分支不存在/已改名导致的 fetch 失败
+fn is_missing_remote_ref_error(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    lower.contains("couldn't find remote ref")
+        || (lower.contains("remote ref") && lower.contains("does not exist"))
+}
+
+/// 执行纯本地 git 子命令（不涉及网络，超时 15 秒）
+async fn run_git_local_cmd(repo_path: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_path)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x08000000);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("无法执行本地 git 命令: {}", e))?;
+
+    match timeout(Duration::from_secs(15), child.wait_with_output()).await {
+        Ok(Ok(output)) => {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if output.status.success() {
+                Ok(stdout)
+            } else if !stderr.is_empty() {
+                Err(stderr)
+            } else {
+                Err(stdout)
+            }
+        }
+        Ok(Err(e)) => Err(format!("本地 git 命令执行出错: {}", e)),
+        Err(_) => Err("本地 git 命令执行超时".to_string()),
+    }
+}
+
+/// 检查本地仓库工作区是否存在未提交修改或未跟踪文件
+async fn is_working_tree_dirty(repo_path: &Path) -> bool {
+    match run_git_local_cmd(repo_path, &["status", "--porcelain"]).await {
+        Ok(out) => !out.trim().is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// 将本地工作区的未提交改动与未跟踪文件安全暂存到 git stash，防止更新覆盖导致用户改动丢失
+/// 显式注入兜底的 user.name / user.email，确保未配置全局 git 身份的机器也能成功创建 stash
+async fn auto_stash_local_changes(repo_path: &Path) -> bool {
+    let tag = format!(
+        "skillhub-auto-backup-{}",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    );
+    run_git_local_cmd(
+        repo_path,
+        &[
+            "-c",
+            "user.name=SkillHub",
+            "-c",
+            "user.email=skillhub@local",
+            "stash",
+            "push",
+            "--include-untracked",
+            "-m",
+            &tag,
+        ],
+    )
+    .await
+    .is_ok()
+}
+
+/// 单分支精准增量 fetch：
+/// - 加 `--no-tags` 避免无关 tag 与上游重打 tag 报错
+/// - 显式 refspec `+refs/heads/<branch>:refs/remotes/origin/<branch>` 强制兼容上游 force-push，
+///   且即使经由国内镜像 URL 拉取也能同步推进 `refs/remotes/origin/<branch>`，杜绝状态漂移
+/// - 浅克隆仓库附加 `--depth 1` 保持极小增量体积
+async fn run_git_fetch_branch_attempt(
+    repo_path: &Path,
+    remote_spec: &str,
+    target_branch: Option<&str>,
+    proxy: Option<&str>,
+    is_shallow: bool,
+    timeout_secs: u64,
+) -> Result<(), String> {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_path)
         .arg("-c").arg("http.version=HTTP/1.1")
-        .arg("-c").arg(format!("http.connectTimeout={}", connect_timeout_secs))
         .arg("-c").arg("http.lowSpeedLimit=1000")
-        .arg("-c").arg("http.lowSpeedTime=15");
+        .arg("-c").arg("http.lowSpeedTime=10");
 
     if let Some(p) = proxy {
         cmd.arg("-c").arg(format!("http.proxy={}", p))
@@ -1469,59 +1702,13 @@ async fn run_git_pull_attempt(repo_path: &Path, proxy: Option<&str>, connect_tim
         }
     }
 
-    cmd.arg("pull")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .kill_on_drop(true)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    #[cfg(target_os = "windows")]
-    {
-        cmd.creation_flags(0x08000000);
+    cmd.arg("fetch").arg("--no-tags");
+    if is_shallow {
+        cmd.arg("--depth").arg("1");
     }
-
-    let child = cmd.spawn().map_err(|e| format!("无法执行 git pull 命令: {}", e))?;
-
-    match timeout(Duration::from_secs(45), child.wait_with_output()).await {
-        Ok(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-
-            if output.status.success() {
-                if stdout.contains("already up to date") || stdout.contains("already up-to-date") || stdout.contains("已经是最新") {
-                    Ok("已是最新".to_string())
-                } else {
-                    Ok("更新成功".to_string())
-                }
-            } else {
-                Err(stderr.to_string())
-            }
-        }
-        Ok(Err(e)) => Err(format!("同步命令执行出错: {}", e)),
-        Err(_) => Err("同步连接超时".into()),
-    }
-}
-
-/// 使用国内 Git 镜像拉取更新（无代理直连 + 指定镜像 URL + HEAD），不篡改本地 `.git/config`
-async fn run_git_pull_mirror_attempt(repo_path: &Path, mirror_git_url: &str, branch: Option<&str>) -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(repo_path)
-        .arg("-c").arg("http.version=HTTP/1.1")
-        .arg("-c").arg("http.connectTimeout=6")
-        .arg("-c").arg("http.lowSpeedLimit=1000")
-        .arg("-c").arg("http.lowSpeedTime=15")
-        .arg("-c").arg("http.proxy=")
-        .arg("-c").arg("https.proxy=");
-
-    for key in &["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
-        cmd.env_remove(key);
-    }
-
-    cmd.arg("pull")
-        .arg("--ff-only")
-        .arg(mirror_git_url);
-    if let Some(b) = branch {
-        cmd.arg(b);
+    cmd.arg(remote_spec);
+    if let Some(b) = target_branch.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        cmd.arg(format!("+refs/heads/{}:refs/remotes/origin/{}", b, b));
     } else {
         cmd.arg("HEAD");
     }
@@ -1536,26 +1723,136 @@ async fn run_git_pull_mirror_attempt(repo_path: &Path, mirror_git_url: &str, bra
         cmd.creation_flags(0x08000000);
     }
 
-    let child = cmd.spawn().map_err(|e| format!("无法执行 git pull 命令: {}", e))?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("无法执行 git fetch 命令: {}", e))?;
 
-    match timeout(Duration::from_secs(45), child.wait_with_output()).await {
+    match timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
         Ok(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-
             if output.status.success() {
-                if stdout.contains("already up to date") || stdout.contains("already up-to-date") || stdout.contains("已经是最新") {
-                    Ok("已是最新".to_string())
-                } else {
-                    Ok("更新成功".to_string())
-                }
+                Ok(())
             } else {
-                Err(stderr.to_string())
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                Err(if !stderr.is_empty() { stderr } else { stdout })
             }
         }
         Ok(Err(e)) => Err(format!("同步命令执行出错: {}", e)),
-        Err(_) => Err("同步连接超时".into()),
+        Err(_) => Err("同步连接超时".to_string()),
     }
+}
+
+/// 将已拉取到本地的 `FETCH_HEAD` 应用到当前工作区，并具备完整自愈能力：
+/// 1. HEAD 与 FETCH_HEAD 一致 -> 直接返回「已是最新」
+/// 2. 优先 `git merge --ff-only FETCH_HEAD` 无损快进
+/// 3. 工作区有本地改动阻塞更新 -> 自动 `git stash push --include-untracked` 备份后再更新
+/// 4. 上游 force-push / 浅克隆截断 / 分叉历史 / 游离 HEAD -> 在确保本地改动已安全备份后对齐到 FETCH_HEAD
+async fn apply_fetched_head_with_recovery(
+    repo_path: &Path,
+    target_branch: Option<&str>,
+) -> Result<String, String> {
+    let fetch_sha = run_git_local_cmd(repo_path, &["rev-parse", "FETCH_HEAD"]).await?;
+    let head_sha = run_git_local_cmd(repo_path, &["rev-parse", "HEAD"]).await.ok();
+
+    if head_sha.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&fetch_sha)) {
+        return Ok("已是最新".to_string());
+    }
+
+    let is_detached = read_local_git_head_branch(repo_path).is_none();
+
+    // 1. 优先尝试无损 fast-forward 合并（仅在非游离 HEAD 下直接 merge）
+    if !is_detached {
+        match run_git_local_cmd(repo_path, &["merge", "--ff-only", "FETCH_HEAD"]).await {
+            Ok(_) => return Ok("更新成功".to_string()),
+            Err(merge_err) => {
+                if is_local_git_corruption_error(&merge_err) {
+                    return Err(merge_err);
+                }
+
+                // 2. 命中工作区改动冲突：先自动 stash 备份，再重试快进或对齐
+                if is_working_tree_conflict_error(&merge_err) {
+                    let stashed = auto_stash_local_changes(repo_path).await;
+                    let ok_msg = if stashed {
+                        "更新成功（已暂存本地改动）".to_string()
+                    } else {
+                        "更新成功".to_string()
+                    };
+                    if run_git_local_cmd(repo_path, &["merge", "--ff-only", "FETCH_HEAD"])
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(ok_msg);
+                    }
+                    // 若 stash 后依然因历史分叉/浅克隆无法 ff，则继续走下方 reset 对齐
+                    run_git_local_cmd(repo_path, &["reset", "--hard", "FETCH_HEAD"]).await?;
+                    return Ok(ok_msg);
+                }
+
+                // 3. 命中历史分叉 / 上游 force-push / 浅克隆截断：先保护脏文件，再安全对齐到 FETCH_HEAD
+                if is_diverged_history_error(&merge_err) {
+                    let stashed = if is_working_tree_dirty(repo_path).await {
+                        auto_stash_local_changes(repo_path).await
+                    } else {
+                        false
+                    };
+                    run_git_local_cmd(repo_path, &["reset", "--hard", "FETCH_HEAD"]).await?;
+                    return Ok(if stashed {
+                        "更新成功（已暂存本地改动）".to_string()
+                    } else {
+                        "更新成功".to_string()
+                    });
+                }
+
+                // 4. 其他非损坏的合并失败（如本地残留中断合并状态 MERGE_HEAD）：保护脏改动后重置对齐
+                let stashed = if is_working_tree_dirty(repo_path).await {
+                    auto_stash_local_changes(repo_path).await
+                } else {
+                    false
+                };
+                let _ = run_git_local_cmd(repo_path, &["merge", "--abort"]).await;
+                run_git_local_cmd(repo_path, &["reset", "--hard", "FETCH_HEAD"]).await?;
+                return Ok(if stashed {
+                    "更新成功（已暂存本地改动）".to_string()
+                } else {
+                    "更新成功".to_string()
+                });
+            }
+        }
+    }
+
+    // 游离 HEAD（detached HEAD）场景：先保护脏文件，再安全切换/对齐到目标分支或 FETCH_HEAD
+    if is_working_tree_dirty(repo_path).await {
+        let _ = auto_stash_local_changes(repo_path).await;
+    }
+    if let Some(b) = target_branch.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        run_git_local_cmd(repo_path, &["checkout", "-B", b, "FETCH_HEAD"]).await?;
+    } else {
+        run_git_local_cmd(repo_path, &["checkout", "--detach", "FETCH_HEAD"]).await?;
+    }
+    Ok("更新成功".to_string())
+}
+
+/// 根据预检胜出的最优通道，组装去重且克制的增量 fetch 候选列表（最多 3 个，避免多通道串行干等）
+fn build_fetch_channels(
+    preferred: FastGitChannel,
+    system_proxy: Option<&str>,
+) -> Vec<FastGitChannel> {
+    let mut list = vec![preferred];
+    let mut push_unique = |ch: FastGitChannel| {
+        if list.len() < 3 && !list.contains(&ch) {
+            list.push(ch);
+        }
+    };
+
+    // 优先补充 1 个高速国内镜像作为快速兜底
+    for (_, prefix) in GITHUB_MIRROR_PREFIXES {
+        push_unique(FastGitChannel::Mirror(prefix));
+    }
+    if let Some(proxy) = system_proxy {
+        push_unique(FastGitChannel::OfficialProxy(proxy.to_string()));
+    }
+    push_unique(FastGitChannel::OfficialDirect);
+    list
 }
 
 enum ZipUpgradeOutcome {
@@ -1745,45 +2042,280 @@ pub async fn pull_repository(repo_path: &Path) -> Result<String, String> {
 
     let mut pull_err = String::new();
 
-    // 1. 如果是完整 Git 仓库（含 .git/objects），只走增量 git pull（绝不穿透降级去重下整仓 ZIP 消耗流量）
+    // 1. 完整 Git 仓库（含 .git/objects）：
+    //    - GitHub 仓库先走 ~500 字节 info/refs 极速预检（复用 Keep-Alive 连接池，0 git 子进程）：
+    //      本地 HEAD SHA 一致直接秒级返回「已是最新」；有新提交则沿预检胜出的最快通道执行单分支精准 fetch + 自愈合并
+    //    - 非 GitHub 或私有仓库走 origin 单分支精准 fetch + 自愈合并
+    //    - 本地 .git 对象库损坏时自动走安全浅克隆原地重建自愈，绝不让用户手动删除重拉
     if has_git_objects {
-        if let Some(ref proxy) = system_proxy {
-            match run_git_pull_attempt(repo_path, Some(proxy), 8).await {
-                Ok(msg) => return Ok(msg),
-                Err(e) => {
-                    if is_non_retryable_git_error(&e) {
-                        return Err(format_git_error(&e));
+        let local_branch = read_local_git_head_branch(repo_path);
+        let local_sha = read_local_git_head_sha(repo_path);
+        let is_shallow = is_shallow_git_repo(repo_path);
+        let raw_remote_url = read_remote_url_from_git_config(repo_path).unwrap_or_default();
+        let is_ssh_remote = raw_remote_url.starts_with("git@") || raw_remote_url.starts_with("ssh://");
+
+        if let Some((ref owner, ref repo, ref branch_from_url, ref norm_url)) = remote_info {
+            let desired_branch = branch_from_url.as_deref().or(local_branch.as_deref());
+
+            // 1.1 500 字节极速预检：无更新直接 0 子进程返回「已是最新」
+            if let Some(probe) = probe_remote_head_info(
+                owner,
+                repo,
+                desired_branch,
+                system_proxy.as_deref(),
+            )
+            .await
+            {
+                if let Some(ref cur_sha) = local_sha {
+                    if cur_sha.eq_ignore_ascii_case(&probe.commit_sha) {
+                        return Ok("已是最新".to_string());
                     }
-                    pull_err = e;
                 }
+
+                // 确认存在上游更新：精准使用远端实际命中的分支名（自动适配 master -> main 等分支改名）
+                let effective_branch = probe
+                    .resolved_branch
+                    .as_deref()
+                    .or(desired_branch)
+                    .or(probe.default_branch.as_deref());
+
+                let mut fetch_ok = false;
+                let mut local_corrupted = false;
+
+                // 若用户使用 SSH 协议克隆，优先走 origin 保留 SSH 凭据，失败再回退预检通道
+                if is_ssh_remote {
+                    match run_git_fetch_branch_attempt(
+                        repo_path,
+                        "origin",
+                        effective_branch,
+                        None,
+                        is_shallow,
+                        25,
+                    )
+                    .await
+                    {
+                        Ok(()) => fetch_ok = true,
+                        Err(e) => {
+                            if is_local_git_corruption_error(&e) {
+                                local_corrupted = true;
+                            }
+                            pull_err = e;
+                        }
+                    }
+                }
+
+                if !fetch_ok && !local_corrupted {
+                    let channels = build_fetch_channels(probe.channel, system_proxy.as_deref());
+                    for ch in channels {
+                        let (remote_spec, proxy_arg): (String, Option<&str>) = match &ch {
+                            FastGitChannel::OfficialProxy(p) => {
+                                (norm_url.clone(), Some(p.as_str()))
+                            }
+                            FastGitChannel::OfficialDirect => (norm_url.clone(), None),
+                            FastGitChannel::Mirror(prefix) => {
+                                (format!("{}/{}/{}.git", prefix, owner, repo), None)
+                            }
+                        };
+
+                        match run_git_fetch_branch_attempt(
+                            repo_path,
+                            &remote_spec,
+                            effective_branch,
+                            proxy_arg,
+                            is_shallow,
+                            25,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                fetch_ok = true;
+                                break;
+                            }
+                            Err(e) => {
+                                // 若指定分支在远端刚被删除/改名，立刻改用 HEAD 重试同通道一次
+                                if is_missing_remote_ref_error(&e) && effective_branch.is_some() {
+                                    if run_git_fetch_branch_attempt(
+                                        repo_path,
+                                        &remote_spec,
+                                        None,
+                                        proxy_arg,
+                                        is_shallow,
+                                        25,
+                                    )
+                                    .await
+                                    .is_ok()
+                                    {
+                                        fetch_ok = true;
+                                        break;
+                                    }
+                                }
+                                if is_local_git_corruption_error(&e) {
+                                    local_corrupted = true;
+                                    pull_err = e;
+                                    break;
+                                }
+                                if is_non_retryable_git_error(&e) {
+                                    return Err(format_git_error(&e));
+                                }
+                                pull_err = e;
+                            }
+                        }
+                    }
+                }
+
+                if fetch_ok {
+                    match apply_fetched_head_with_recovery(repo_path, effective_branch).await {
+                        Ok(msg) => return Ok(msg),
+                        Err(e) => {
+                            if is_local_git_corruption_error(&e) {
+                                local_corrupted = true;
+                                pull_err = e;
+                            } else {
+                                return Err(format_git_error(&e));
+                            }
+                        }
+                    }
+                }
+
+                // 本地 .git 对象库损坏自愈：安全浅克隆到临时目录后原子替换（失败自动回滚）
+                if local_corrupted {
+                    match try_upgrade_zip_repo_to_git(
+                        repo_path,
+                        owner,
+                        repo,
+                        effective_branch,
+                        norm_url,
+                        system_proxy.as_deref(),
+                    )
+                    .await
+                    {
+                        ZipUpgradeOutcome::Upgraded => return Ok("更新成功".to_string()),
+                        ZipUpgradeOutcome::Abort(e) => return Err(format_git_error(&e)),
+                        ZipUpgradeOutcome::FallbackToZip => {}
+                    }
+                }
+
+                return Err(format_git_error(&pull_err));
             }
         }
-        let direct_timeout = if system_proxy.is_some() { 5 } else { 4 };
-        match run_git_pull_attempt(repo_path, None, direct_timeout).await {
-            Ok(msg) => return Ok(msg),
-            Err(e) => {
-                if is_non_retryable_git_error(&e) {
-                    return Err(format_git_error(&e));
-                }
-                if pull_err.is_empty() {
-                    pull_err = e;
+
+        // 1.2 非 GitHub 仓库，或私有 GitHub 仓库（公开 info/refs 预检未通过，需要本机 Git 凭据/SSH）：
+        //     直接经 origin 执行精准单分支 fetch + 自愈合并，严禁将私有仓请求发往第三方镜像
+        let target_branch = remote_info
+            .as_ref()
+            .and_then(|(_, _, b, _)| b.as_deref())
+            .or(local_branch.as_deref());
+
+        let mut fetch_ok = false;
+        let mut local_corrupted = false;
+
+        if !is_ssh_remote {
+            if let Some(ref proxy) = system_proxy {
+                match run_git_fetch_branch_attempt(
+                    repo_path,
+                    "origin",
+                    target_branch,
+                    Some(proxy),
+                    is_shallow,
+                    25,
+                )
+                .await
+                {
+                    Ok(()) => fetch_ok = true,
+                    Err(e) => {
+                        if is_missing_remote_ref_error(&e) && target_branch.is_some()
+                            && run_git_fetch_branch_attempt(
+                                repo_path,
+                                "origin",
+                                None,
+                                Some(proxy),
+                                is_shallow,
+                                25,
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            fetch_ok = true;
+                        } else if is_local_git_corruption_error(&e) {
+                            local_corrupted = true;
+                            pull_err = e;
+                        } else if is_non_retryable_git_error(&e) {
+                            return Err(format_git_error(&e));
+                        } else {
+                            pull_err = e;
+                        }
+                    }
                 }
             }
         }
 
-        if let Some((ref owner, ref repo, ref branch, _)) = remote_info {
-            let local_branch = read_local_git_head_branch(repo_path);
-            let target_branch = branch.as_deref().or(local_branch.as_deref());
-            for (_, prefix) in GITHUB_MIRROR_PREFIXES {
-                let mirror_git_url = format!("{}/{}/{}.git", prefix, owner, repo);
-                match run_git_pull_mirror_attempt(repo_path, &mirror_git_url, target_branch).await {
-                    Ok(msg) => return Ok(msg),
-                    Err(e) => {
-                        if is_non_retryable_git_error(&e) {
-                            return Err(format_git_error(&e));
-                        }
+        if !fetch_ok && !local_corrupted {
+            match run_git_fetch_branch_attempt(
+                repo_path,
+                "origin",
+                target_branch,
+                None,
+                is_shallow,
+                25,
+            )
+            .await
+            {
+                Ok(()) => fetch_ok = true,
+                Err(e) => {
+                    if is_missing_remote_ref_error(&e) && target_branch.is_some()
+                        && run_git_fetch_branch_attempt(
+                            repo_path,
+                            "origin",
+                            None,
+                            None,
+                            is_shallow,
+                            25,
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        fetch_ok = true;
+                    } else if is_local_git_corruption_error(&e) {
+                        local_corrupted = true;
+                        pull_err = e;
+                    } else if is_non_retryable_git_error(&e) {
+                        return Err(format_git_error(&e));
+                    } else if pull_err.is_empty() {
                         pull_err = e;
                     }
+                }
+            }
+        }
+
+        if fetch_ok {
+            match apply_fetched_head_with_recovery(repo_path, target_branch).await {
+                Ok(msg) => return Ok(msg),
+                Err(e) => {
+                    if is_local_git_corruption_error(&e) {
+                        local_corrupted = true;
+                        pull_err = e;
+                    } else {
+                        return Err(format_git_error(&e));
+                    }
+                }
+            }
+        }
+
+        if local_corrupted {
+            if let Some((ref owner, ref repo, _, ref norm_url)) = remote_info {
+                match try_upgrade_zip_repo_to_git(
+                    repo_path,
+                    owner,
+                    repo,
+                    target_branch,
+                    norm_url,
+                    system_proxy.as_deref(),
+                )
+                .await
+                {
+                    ZipUpgradeOutcome::Upgraded => return Ok("更新成功".to_string()),
+                    ZipUpgradeOutcome::Abort(e) => return Err(format_git_error(&e)),
+                    ZipUpgradeOutcome::FallbackToZip => {}
                 }
             }
         }
@@ -2073,6 +2605,147 @@ mod tests {
         std::fs::write(git_dir.join("HEAD"), "57217cf86ba38148a57af9e90d14a4c049558330\n").unwrap();
         assert_eq!(read_local_git_head_branch(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_git_info_refs_head_symref_and_resolved_branch() {
+        let sample = "001e# service=git-upload-pack\n\
+0000015957217cf86ba38148a57af9e90d14a4c049558330 HEAD\0multi_ack symref=HEAD:refs/heads/main\n\
+003f57217cf86ba38148a57af9e90d14a4c049558330 refs/heads/main\n\
+003ea1b2c3d4e5f60718293a4b5c6d7e8f9012345678 refs/heads/dev\n\
+0000";
+        let (sha1, def1, res1) = parse_git_info_refs_head(sample, None).unwrap();
+        assert_eq!(sha1, "57217cf86ba38148a57af9e90d14a4c049558330");
+        assert_eq!(def1.as_deref(), Some("main"));
+        assert_eq!(res1.as_deref(), Some("main"));
+
+        let (sha2, def2, res2) = parse_git_info_refs_head(sample, Some("dev")).unwrap();
+        assert_eq!(sha2, "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678");
+        assert_eq!(def2.as_deref(), Some("main"));
+        assert_eq!(res2.as_deref(), Some("dev"));
+
+        // 请求旧分支 master（远端已改名为 main）：应自动回退到 default_branch main
+        let (sha3, def3, res3) = parse_git_info_refs_head(sample, Some("master")).unwrap();
+        assert_eq!(sha3, "57217cf86ba38148a57af9e90d14a4c049558330");
+        assert_eq!(def3.as_deref(), Some("main"));
+        assert_eq!(res3.as_deref(), Some("main"));
+    }
+
+    /// 测试辅助：在指定目录运行同步 git 命令并断言成功
+    fn run_test_git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("failed to execute git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed in {:?}: stdout={}, stderr={}",
+            args,
+            dir,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// 测试辅助：构造一个本地 bare 远端 + 作者工作区 + 浅克隆本地工作区
+    fn setup_local_bare_and_shallow_clone(prefix: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("{}_{}", prefix, uuid::Uuid::new_v4().simple()));
+        let bare = root.join("remote.git");
+        let author = root.join("author");
+        let local = root.join("local");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&author).unwrap();
+
+        run_test_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_test_git(&author, &["init", "-b", "main"]);
+        std::fs::write(author.join("SKILL.md"), "# v1\n").unwrap();
+        run_test_git(&author, &["add", "."]);
+        run_test_git(&author, &["commit", "-m", "v1"]);
+        run_test_git(&author, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_test_git(&author, &["push", "-u", "origin", "main"]);
+
+        // 使用 file:// 协议模拟浅克隆（本地路径不带 file:// 时 git 会忽略 --depth）
+        let file_url = format!("file://{}", bare.to_string_lossy().replace('\\', "/"));
+        run_test_git(
+            &root,
+            &["clone", "--depth", "1", "--single-branch", &file_url, local.to_str().unwrap()],
+        );
+        (root, bare, author, local)
+    }
+
+    #[tokio::test]
+    async fn test_pull_repository_up_to_date_and_fast_forward_updates_origin_ref() {
+        let (root, _bare, author, local) = setup_local_bare_and_shallow_clone("skillhub_pull_ff");
+
+        // 1. 无新提交应返回「已是最新」
+        let r1 = pull_repository(&local).await.unwrap();
+        assert_eq!(r1, "已是最新");
+
+        // 2. 上游推送新提交 v2
+        std::fs::write(author.join("SKILL.md"), "# v2\n").unwrap();
+        run_test_git(&author, &["add", "."]);
+        run_test_git(&author, &["commit", "-m", "v2"]);
+        run_test_git(&author, &["push", "origin", "main"]);
+        let remote_sha = run_test_git(&author, &["rev-parse", "HEAD"]);
+
+        let r2 = pull_repository(&local).await.unwrap();
+        assert_eq!(r2, "更新成功");
+        assert_eq!(std::fs::read_to_string(local.join("SKILL.md")).unwrap(), "# v2\n");
+        // 验证 refs/remotes/origin/main 同步推进，不产生 ahead of origin/main 漂移
+        let origin_ref_sha = run_test_git(&local, &["rev-parse", "refs/remotes/origin/main"]);
+        assert_eq!(origin_ref_sha, remote_sha);
+        assert_eq!(read_local_git_head_sha(&local).as_deref(), Some(remote_sha.as_str()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_pull_repository_recovers_from_force_push_and_shallow_diverge() {
+        let (root, _bare, author, local) = setup_local_bare_and_shallow_clone("skillhub_pull_fp");
+
+        // 上游直接 amend + force-push 重写历史（浅克隆下直接 git pull --ff-only 必然失败）
+        std::fs::write(author.join("SKILL.md"), "# rewritten-v2\n").unwrap();
+        run_test_git(&author, &["add", "."]);
+        run_test_git(&author, &["commit", "--amend", "-m", "rewritten"]);
+        run_test_git(&author, &["push", "--force", "origin", "main"]);
+        let rewritten_sha = run_test_git(&author, &["rev-parse", "HEAD"]);
+
+        let res = pull_repository(&local).await.unwrap();
+        assert_eq!(res, "更新成功");
+        assert_eq!(std::fs::read_to_string(local.join("SKILL.md")).unwrap(), "# rewritten-v2\n");
+        assert_eq!(read_local_git_head_sha(&local).as_deref(), Some(rewritten_sha.as_str()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_pull_repository_recovers_dirty_working_tree_with_stash_backup() {
+        let (root, _bare, author, local) = setup_local_bare_and_shallow_clone("skillhub_pull_dirty");
+
+        // 本地脏修改已跟踪文件（模拟现场 html-ppt-skill 的场景）
+        std::fs::write(local.join("SKILL.md"), "# local dirty edit\n").unwrap();
+
+        // 上游推送了新版本
+        std::fs::write(author.join("SKILL.md"), "# upstream v2\n").unwrap();
+        run_test_git(&author, &["add", "."]);
+        run_test_git(&author, &["commit", "-m", "upstream v2"]);
+        run_test_git(&author, &["push", "origin", "main"]);
+
+        let res = pull_repository(&local).await.unwrap();
+        assert!(res.starts_with("更新成功"), "unexpected msg: {}", res);
+        assert_eq!(std::fs::read_to_string(local.join("SKILL.md")).unwrap(), "# upstream v2\n");
+        // 验证本地改动被安全备份进 git stash，没有丢失
+        let stash_list = run_test_git(&local, &["stash", "list"]);
+        assert!(
+            stash_list.contains("skillhub-auto-backup-"),
+            "expected auto-backup stash, got: {}",
+            stash_list
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

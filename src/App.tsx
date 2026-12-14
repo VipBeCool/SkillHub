@@ -87,6 +87,50 @@ const getExportTimeStr = () => new Date().toISOString().replace(/[:.]/g, '-');
 
 type AppModule = 'skills' | 'prompts' | 'resources';
 
+// 仓库批量同步状态与日志项定义
+type SyncLogStatus = 'queued' | 'running' | 'success' | 'error' | 'skipped';
+interface SyncLogItem {
+  id: string;
+  label: string;
+  status: SyncLogStatus;
+  message?: string;
+}
+
+// 批量检查/同步仓库的默认并发槽位数（兼顾速度与代理/镜像连接稳定性）
+const SYNC_CONCURRENCY = 5;
+
+// 有限并发执行器：避免大量仓库串行阻塞或瞬间打满连接数
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+  shouldCancel?: () => boolean
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        if (shouldCancel?.()) break;
+        const currentIndex = nextIndex++;
+        await worker(items[currentIndex]);
+      }
+    })
+  );
+}
+
+// 提取适合在同步弹窗内联展示的简短错误摘要
+function formatBriefSyncError(raw?: string): string {
+  if (!raw) return '更新失败';
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  const detailIdx = cleaned.indexOf('(详细信息:');
+  if (detailIdx > 0) {
+    return cleaned.slice(0, detailIdx).trim();
+  }
+  return cleaned.length > 48 ? `${cleaned.slice(0, 48)}…` : cleaned;
+}
+
 function App() {
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(() => {
     return localStorage.getItem("skillhub_selected_workspace");
@@ -484,7 +528,7 @@ function App() {
   const isUpdatingReposRef = useRef(false);
   const isCheckingAllInstalledRef = useRef(false);
   const [isRetryingMissing, setIsRetryingMissing] = useState(false);
-  const [syncLogs, setSyncLogs] = useState<{ id: string, label: string, status: 'pending' | 'success' | 'error' | 'skipped', message?: string }[]>([]);
+  const [syncLogs, setSyncLogs] = useState<SyncLogItem[]>([]);
   const [isSyncPopupMinimized, setIsSyncPopupMinimized] = useState(false);
   const [cloningRepos, setCloningRepos] = useState<CloningRepo[]>([]);
   const [inspectingCloneRepo, setInspectingCloneRepo] = useState<CloningRepo | null>(null);
@@ -848,9 +892,17 @@ function App() {
       }
 
       setIsSyncPopupMinimized(false);
-      let totalLogs: { id: string, label: string, status: 'pending' | 'success' | 'error' | 'skipped', message?: string }[] =
-        repos.map(r => ({ id: r.path, label: r.name, status: 'pending', message: '' }));
-      setSyncLogs(totalLogs);
+      const initialLogs: SyncLogItem[] = repos.map(r => ({
+        id: r.path,
+        label: r.name,
+        status: 'queued',
+        message: '',
+      }));
+      setSyncLogs(initialLogs);
+
+      const updateLogItem = (id: string, status: SyncLogStatus, message: string) => {
+        setSyncLogs(prev => prev.map(l => (l.id === id ? { ...l, status, message } : l)));
+      };
 
       const resolveDirPath = (repo: GroupedRepo) =>
         directories.find(d => d.id === repo.source_dir_id)?.path ||
@@ -859,12 +911,12 @@ function App() {
 
       const dirsToRescan = new Set<string>();
       let hasLocalRefreshed = false;
+      let errorCount = 0;
 
-      for (const repo of repos) {
+      await runWithConcurrency(repos, SYNC_CONCURRENCY, async (repo) => {
         if (repo.source_type === 'online') {
-          totalLogs = totalLogs.map(l => l.id === repo.path ? { ...l, status: 'skipped', message: '线上跳过' } : l);
-          setSyncLogs([...totalLogs]);
-          continue;
+          updateLogItem(repo.path, 'skipped', '线上跳过');
+          return;
         }
 
         const dirPath = resolveDirPath(repo);
@@ -872,34 +924,35 @@ function App() {
         if (repo.source_type !== 'github') {
           // 单独针对本地仓库点击“重新扫描目录”时刷新索引；批量混合更新时跳过 Git 拉取
           if (repos.length === 1 && dirPath) {
+            updateLogItem(repo.path, 'running', '');
             try {
               await invoke("rescan_directory", { path: dirPath });
               hasLocalRefreshed = true;
-              totalLogs = totalLogs.map(l => l.id === repo.path ? { ...l, status: 'success', message: '已刷新' } : l);
+              updateLogItem(repo.path, 'success', '已刷新');
             } catch (err) {
-              totalLogs = totalLogs.map(l => l.id === repo.path ? { ...l, status: 'error', message: String(err) } : l);
+              errorCount += 1;
+              updateLogItem(repo.path, 'error', String(err));
             }
           } else {
-            totalLogs = totalLogs.map(l => l.id === repo.path ? { ...l, status: 'skipped', message: '本地跳过' } : l);
+            updateLogItem(repo.path, 'skipped', '本地跳过');
           }
-          setSyncLogs([...totalLogs]);
-          continue;
+          return;
         }
 
+        updateLogItem(repo.path, 'running', '');
         try {
           const msg = await invoke<string>("pull_single_repo", { path: repo.path });
           if (msg === '已是最新') {
-            totalLogs = totalLogs.map(l => l.id === repo.path ? { ...l, status: 'skipped', message: msg } : l);
+            updateLogItem(repo.path, 'skipped', msg);
           } else {
-            totalLogs = totalLogs.map(l => l.id === repo.path ? { ...l, status: 'success', message: msg } : l);
+            updateLogItem(repo.path, 'success', msg);
             if (dirPath) dirsToRescan.add(dirPath);
           }
-          setSyncLogs([...totalLogs]);
         } catch (err) {
-          totalLogs = totalLogs.map(l => l.id === repo.path ? { ...l, status: 'error', message: String(err) } : l);
-          setSyncLogs([...totalLogs]);
+          errorCount += 1;
+          updateLogItem(repo.path, 'error', String(err));
         }
-      }
+      });
 
       // 仅对实际发生变更的目录重新扫描，减少无谓磁盘 IO
       if (dirsToRescan.size > 0) {
@@ -914,7 +967,7 @@ function App() {
       syncLogsHideTimerRef.current = setTimeout(() => {
         setSyncLogs([]);
         syncLogsHideTimerRef.current = null;
-      }, 5000);
+      }, errorCount > 0 ? 12000 : 5000);
     } finally {
       isUpdatingReposRef.current = false;
     }
@@ -1302,7 +1355,7 @@ function App() {
         const dirsToRescan = new Set<string>();
         const normPath = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '');
 
-        for (const item of items) {
+        await runWithConcurrency(items, SYNC_CONCURRENCY, async (item) => {
           setUpdatingInstalledPaths(prev => new Set(prev).add(item.path));
           try {
             const msg = await invoke<string>('pull_single_repo', { path: item.path });
@@ -1325,7 +1378,7 @@ function App() {
               return next;
             });
           }
-        }
+        });
 
         if (dirsToRescan.size > 0) {
           for (const dirPath of dirsToRescan) {
@@ -1595,7 +1648,11 @@ function App() {
         setIsSyncPopupMinimized(true); // 手动同步时默认最小化
       }
 
-      let totalLogs: { id: string, label: string, status: 'pending' | 'success' | 'error' | 'skipped', message?: string }[] = [];
+      let errorCount = 0;
+      const updateSyncLog = (id: string, status: SyncLogStatus, message: string) => {
+        if (!isManual) return;
+        setSyncLogs(prev => prev.map(l => (l.id === id ? { ...l, status, message } : l)));
+      };
 
       for (const dir of dirsToSync) {
         try {
@@ -1608,30 +1665,42 @@ function App() {
           }
 
           if (isManual) {
-            const newLogs = repos.map(r => ({ id: r.path, label: r.name, status: 'pending' as const, message: '' }));
-            totalLogs = [...totalLogs, ...newLogs];
-            setSyncLogs([...totalLogs]);
+            const newLogs: SyncLogItem[] = repos.map(r => ({
+              id: r.path,
+              label: r.name,
+              status: 'queued',
+              message: '',
+            }));
+            setSyncLogs(prev => [...prev, ...newLogs]);
           }
 
           let anyRepoUpdated = false;
-          for (const repo of repos) {
-            if (currentSyncRunId.current !== runId) break;
-            try {
-              const msg = await invoke<string>("pull_single_repo", { path: repo.path });
-              if (currentSyncRunId.current !== runId) break; // Check again after await
+          await runWithConcurrency(
+            repos,
+            SYNC_CONCURRENCY,
+            async (repo) => {
+              if (currentSyncRunId.current !== runId) return;
+              updateSyncLog(repo.path, 'running', '');
+              try {
+                const msg = await invoke<string>("pull_single_repo", { path: repo.path });
+                if (currentSyncRunId.current !== runId) return;
 
-              if (msg === '已是最新') {
-                totalLogs = totalLogs.map(l => l.id === repo.path ? { ...l, status: 'skipped', message: msg } : l);
-              } else {
-                anyRepoUpdated = true;
-                totalLogs = totalLogs.map(l => l.id === repo.path ? { ...l, status: 'success', message: msg } : l);
+                if (msg === '已是最新') {
+                  updateSyncLog(repo.path, 'skipped', msg);
+                } else {
+                  anyRepoUpdated = true;
+                  updateSyncLog(repo.path, 'success', msg);
+                }
+              } catch (e) {
+                if (currentSyncRunId.current !== runId) return;
+                errorCount += 1;
+                updateSyncLog(repo.path, 'error', String(e));
               }
-              if (isManual) setSyncLogs([...totalLogs]);
-            } catch (e) {
-              totalLogs = totalLogs.map(l => l.id === repo.path ? { ...l, status: 'error', message: String(e) } : l);
-              if (isManual) setSyncLogs([...totalLogs]);
-            }
-          }
+            },
+            () => currentSyncRunId.current !== runId
+          );
+
+          if (currentSyncRunId.current !== runId) break;
 
           // 手动同步或存在实际更新时才重扫目录索引
           if (isManual || anyRepoUpdated) {
@@ -1653,7 +1722,7 @@ function App() {
               setSyncLogs([]);
             }
             syncLogsHideTimerRef.current = null;
-          }, 5000); // 同步完默认5秒自动隐藏
+          }, errorCount > 0 ? 12000 : 5000); // 有失败项时延长展示时间便于查看原因
         }
       }
     } finally {
@@ -3918,92 +3987,128 @@ function App() {
                   </div>
 
                   {/* Sync Progress Panel */}
-                  {syncLogs.length > 0 && (
-                    <div
-                      className={`absolute bottom-8 right-8 bg-white/90 backdrop-blur-xl border border-[var(--color-border)] rounded-2xl shadow-2xl transition-all duration-300 z-50 ${isSyncPopupMinimized ? 'w-auto p-3 flex items-center space-x-3 cursor-pointer hover:bg-white hover:scale-105' : 'w-80 p-4'}`}
-                      onClick={() => { if (isSyncPopupMinimized) setIsSyncPopupMinimized(false); }}
-                    >
-                      {isSyncPopupMinimized ? (
-                        <>
-                          <RefreshCw className={`w-5 h-5 ${(isSyncingAll || syncLogs.some(l => l.status === 'pending')) ? 'animate-spin text-[var(--color-primary)]' : 'text-green-500'}`} />
-                          <div className="flex flex-col pr-2">
-                            <span className="text-sm font-medium text-[var(--foreground)]">{(isSyncingAll || syncLogs.some(l => l.status === 'pending')) ? "正在同步更新..." : "同步完成"}</span>
-                            <span className="text-[10px] text-[var(--color-muted)]">{syncLogs.length} 仓库 ({syncLogs.filter(l => l.status === 'success').length} 同步, {syncLogs.filter(l => l.status === 'error').length} 失败)</span>
-                          </div>
-                          <button onClick={(e) => {
-                            e.stopPropagation();
-                            if (syncLogsHideTimerRef.current) {
-                              clearTimeout(syncLogsHideTimerRef.current);
-                              syncLogsHideTimerRef.current = null;
-                            }
-                            if (isSyncingAll) {
-                              currentSyncRunId.current = 0;
-                              isSyncingAllRef.current = false;
-                              setIsSyncingAll(false);
-                            }
-                            setSyncLogs([]);
-                          }} className="p-1.5 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors ml-2 border-l border-[var(--color-border)] pl-2">
-                            <X className="w-4 h-4" />
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <div className="flex justify-between items-center mb-3 text-sm">
-                            <span className="font-medium text-[var(--foreground)] flex items-center">
-                              <RefreshCw className={`w-4 h-4 mr-2 ${(isSyncingAll || syncLogs.some(l => l.status === 'pending')) ? 'animate-spin text-[var(--color-primary)]' : 'text-green-500'}`} />
-                              {(isSyncingAll || syncLogs.some(l => l.status === 'pending')) ? "正在同步更新..." : "同步完成"}
-                            </span>
-                            <div className="flex items-center">
-                              <Tooltip content="最小化">
-                                <button onClick={(e) => { e.stopPropagation(); setIsSyncPopupMinimized(true); }} className="p-1.5 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors mr-1">
-                                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-                                </button>
-                              </Tooltip>
-                              <Tooltip content="停止/关闭">
-                                <button onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (syncLogsHideTimerRef.current) {
-                                    clearTimeout(syncLogsHideTimerRef.current);
-                                    syncLogsHideTimerRef.current = null;
-                                  }
-                                  if (isSyncingAll) {
-                                    currentSyncRunId.current = 0;
-                                    isSyncingAllRef.current = false;
-                                    setIsSyncingAll(false);
-                                  }
-                                  setSyncLogs([]);
-                                }} className="p-1.5 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors">
-                                  <X className="w-4 h-4" />
-                                </button>
-                              </Tooltip>
+                  {syncLogs.length > 0 && (() => {
+                    const isSyncInFlight = isSyncingAll || syncLogs.some(l => l.status === 'queued' || l.status === 'running');
+                    const successCount = syncLogs.filter(l => l.status === 'success').length;
+                    const skippedCount = syncLogs.filter(l => l.status === 'skipped').length;
+                    const errorCount = syncLogs.filter(l => l.status === 'error').length;
+                    const doneCount = successCount + skippedCount + errorCount;
+
+                    return (
+                      <div
+                        className={`absolute bottom-8 right-8 bg-white/95 backdrop-blur-xl border border-[var(--color-border)] rounded-2xl shadow-2xl transition-all duration-300 z-50 ${isSyncPopupMinimized ? 'w-auto p-3 flex items-center space-x-3 cursor-pointer hover:bg-white hover:scale-105' : 'w-[360px] p-4'}`}
+                        onClick={() => { if (isSyncPopupMinimized) setIsSyncPopupMinimized(false); }}
+                      >
+                        {isSyncPopupMinimized ? (
+                          <>
+                            <RefreshCw className={`w-5 h-5 ${isSyncInFlight ? 'animate-spin text-[var(--color-primary)]' : errorCount > 0 ? 'text-amber-500' : 'text-green-500'}`} />
+                            <div className="flex flex-col pr-2">
+                              <span className="text-sm font-medium text-[var(--foreground)]">
+                                {isSyncInFlight ? `正在同步更新 (${doneCount}/${syncLogs.length})...` : errorCount > 0 ? "同步完成（部分失败）" : "同步完成"}
+                              </span>
+                              <span className="text-[10px] text-[var(--color-muted)]">
+                                {syncLogs.length} 仓库 ({successCount} 同步, {skippedCount} 跳过, <span className={errorCount > 0 ? 'text-red-500 font-semibold' : ''}>{errorCount} 失败</span>)
+                              </span>
                             </div>
-                          </div>
-
-                          <div className="text-[10px] text-[var(--color-muted)] mb-3 pb-2 border-b border-[var(--color-border)]">
-                            共 {syncLogs.length} 个 GitHub 仓库 <span className="text-green-500 font-semibold ml-1">同步 {syncLogs.filter(l => l.status === 'success').length}</span> <span className="text-gray-500 font-semibold ml-1">跳过 {syncLogs.filter(l => l.status === 'skipped').length}</span> <span className="text-red-500 font-semibold ml-1">失败 {syncLogs.filter(l => l.status === 'error').length}</span>
-                          </div>
-
-                          <div className="space-y-2 max-h-[300px] overflow-y-auto pr-5 custom-scrollbar">
-                            {syncLogs.map(log => (
-                              <div key={log.id} className="flex items-center justify-between text-xs py-0.5 pr-2">
-                                <Tooltip content={log.label}>
-                                  <span className="text-[var(--color-muted)] truncate flex-1 mr-3 cursor-default">{log.label}</span>
+                            <button onClick={(e) => {
+                              e.stopPropagation();
+                              if (syncLogsHideTimerRef.current) {
+                                clearTimeout(syncLogsHideTimerRef.current);
+                                syncLogsHideTimerRef.current = null;
+                              }
+                              if (isSyncingAll) {
+                                currentSyncRunId.current = 0;
+                                isSyncingAllRef.current = false;
+                                setIsSyncingAll(false);
+                              }
+                              setSyncLogs([]);
+                            }} className="p-1.5 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors ml-2 border-l border-[var(--color-border)] pl-2">
+                              <X className="w-4 h-4" />
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <div className="flex justify-between items-center mb-3 text-sm">
+                              <span className="font-medium text-[var(--foreground)] flex items-center">
+                                <RefreshCw className={`w-4 h-4 mr-2 ${isSyncInFlight ? 'animate-spin text-[var(--color-primary)]' : errorCount > 0 ? 'text-amber-500' : 'text-green-500'}`} />
+                                {isSyncInFlight ? `正在同步更新 (${doneCount}/${syncLogs.length})...` : errorCount > 0 ? "同步完成（部分失败）" : "同步完成"}
+                              </span>
+                              <div className="flex items-center">
+                                <Tooltip content="最小化">
+                                  <button onClick={(e) => { e.stopPropagation(); setIsSyncPopupMinimized(true); }} className="p-1.5 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors mr-1">
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+                                  </button>
                                 </Tooltip>
-                                {log.status === 'pending' && <span className="text-blue-500 font-medium shrink-0 animate-pulse">正在扫描...</span>}
-                                {log.status === 'success' && <span className="text-green-500 font-medium shrink-0 text-right w-16 truncate">{log.message || '更新成功'}</span>}
-                                {log.status === 'skipped' && <span className="text-gray-500 font-medium shrink-0 text-right w-16 truncate">{log.message || '已跳过'}</span>}
-                                {log.status === 'error' && (
-                                  <Tooltip content={log.message || '更新失败'}>
-                                    <span className="text-red-500 font-medium shrink-0 truncate max-w-[80px] text-right cursor-default">更新失败</span>
-                                  </Tooltip>
-                                )}
+                                <Tooltip content="停止/关闭">
+                                  <button onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (syncLogsHideTimerRef.current) {
+                                      clearTimeout(syncLogsHideTimerRef.current);
+                                      syncLogsHideTimerRef.current = null;
+                                    }
+                                    if (isSyncingAll) {
+                                      currentSyncRunId.current = 0;
+                                      isSyncingAllRef.current = false;
+                                      setIsSyncingAll(false);
+                                    }
+                                    setSyncLogs([]);
+                                  }} className="p-1.5 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors">
+                                    <X className="w-4 h-4" />
+                                  </button>
+                                </Tooltip>
                               </div>
-                            ))}
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  )}
+                            </div>
+
+                            <div className="text-[11px] text-[var(--color-muted)] mb-3 pb-2 border-b border-[var(--color-border)]">
+                              共 {syncLogs.length} 个 GitHub 仓库 <span className="text-green-500 font-semibold ml-1">同步 {successCount}</span> <span className="text-gray-500 font-semibold ml-1">跳过 {skippedCount}</span> <span className="text-red-500 font-semibold ml-1">失败 {errorCount}</span>
+                            </div>
+
+                            <div className="space-y-2 max-h-[300px] overflow-y-auto pr-2 custom-scrollbar">
+                              {syncLogs.map(log => (
+                                <div key={log.id} className="py-0.5 pr-1">
+                                  <div className="flex items-center justify-between text-xs gap-2">
+                                    <Tooltip content={log.label}>
+                                      <span className="text-[var(--color-muted)] truncate flex-1 cursor-default">{log.label}</span>
+                                    </Tooltip>
+                                    {log.status === 'queued' && (
+                                      <span className="text-gray-400 font-normal shrink-0">排队中</span>
+                                    )}
+                                    {log.status === 'running' && (
+                                      <span className="text-blue-500 font-medium shrink-0 animate-pulse">同步中...</span>
+                                    )}
+                                    {log.status === 'success' && (
+                                      <Tooltip content={log.message || '更新成功'}>
+                                        <span className="text-green-600 font-medium shrink-0 text-right max-w-[120px] truncate cursor-default">
+                                          {log.message || '更新成功'}
+                                        </span>
+                                      </Tooltip>
+                                    )}
+                                    {log.status === 'skipped' && (
+                                      <span className="text-gray-500 font-medium shrink-0 text-right max-w-[90px] truncate">
+                                        {log.message || '已跳过'}
+                                      </span>
+                                    )}
+                                    {log.status === 'error' && (
+                                      <Tooltip content={log.message || '更新失败'}>
+                                        <span className="text-red-500 font-medium shrink-0 text-right cursor-default">更新失败</span>
+                                      </Tooltip>
+                                    )}
+                                  </div>
+                                  {log.status === 'error' && log.message && (
+                                    <Tooltip content={log.message}>
+                                      <div className="text-[11px] text-red-500/80 truncate mt-0.5 cursor-default">
+                                        {formatBriefSyncError(log.message)}
+                                      </div>
+                                    </Tooltip>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               )) : currentTabModule === 'prompts' ? (
                 /* 提示词管理模块 */
