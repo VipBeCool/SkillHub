@@ -3239,6 +3239,8 @@ pub async fn install_remote_subskill_to_workspace(
         tx.commit().map_err(|e| e.to_string())?;
     }
 
+    crate::emit_data_changed(&app, "skills", "mutation");
+
     Ok(InstallRemoteSkillResult {
         installed_path: final_dir_str,
         folder_name,

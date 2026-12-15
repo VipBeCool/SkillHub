@@ -241,10 +241,10 @@ export const SkillLibrarySelector = forwardRef<SkillLibrarySelectorRef, SkillLib
       }
       await invoke('remove_source_directory', { id: dir.id, deleteLocal });
       onDirectoriesChange();
-      // If selected was deleted, select first available
+      // 若删除的是当前选中的技能库，则切换到下一个或清空选中状态
       if (selectedId === dir.id) {
         const next = directories.find(d => d.id !== dir.id);
-        if (next) onSelect(next.id);
+        onSelect(next ? next.id : '');
       }
       setMenuOpenId(null);
     } catch (err) {
@@ -308,6 +308,7 @@ export const SkillLibrarySelector = forwardRef<SkillLibrarySelectorRef, SkillLib
 
       {isOpen && (
         <div 
+          data-peek-keep-open="left"
           className="absolute top-0 mt-0 w-max min-w-[380px] max-w-[500px] bg-white/95 backdrop-blur-2xl border border-black/[0.08] rounded-xl shadow-[0_8px_30px_rgb(0,0,0,0.12)] z-[100] animate-in fade-in slide-in-from-top-2 duration-200 flex flex-col max-h-[70vh]"
           style={{ left: `${popupX}px` }}
         >

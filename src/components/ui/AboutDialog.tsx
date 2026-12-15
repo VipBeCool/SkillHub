@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { X, RefreshCw, User, GitFork, Coffee, MessageSquare, Mail, Download, ArrowRight } from "lucide-react";
+import { X, RefreshCw, User, GitFork, Coffee, MessageSquare, Mail, Download, ArrowRight, Star } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import { check, Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -34,6 +34,13 @@ const QQIcon = ({ className }: { className?: string }) => (
   </svg>
 );
 
+// GitHub 线性图标（用于去点 Star 按钮）
+const GithubIcon = ({ className }: { className?: string }) => (
+  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.24c3-.3 6-1.5 6-6.76a5.5 5.5 0 0 0-1.5-3.8 5.1 5.1 0 0 0-.1-3.8s-1.2-.4-3.9 1.4a13.4 13.4 0 0 0-7 0C6.3 2.4 5.1 2.8 5.1 2.8a5.1 5.1 0 0 0-.1 3.8 5.5 5.5 0 0 0-1.5 3.8c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22" />
+  </svg>
+);
+
 interface AboutCardProps {
   icon: React.ReactNode;
   title: string;
@@ -63,6 +70,8 @@ function AboutCard({ icon, title, subtitle, onClick, isActive }: AboutCardProps)
   );
 }
 
+const STAR_BANNER_STORAGE_KEY = "skillhub_about_star_state";
+
 export function AboutDialog({ isOpen, onClose, onOpenCommunity }: AboutDialogProps) {
   const [appVersion, setAppVersion] = useState<string>("...");
   const [isChecking, setIsChecking] = useState(false);
@@ -78,6 +87,36 @@ export function AboutDialog({ isOpen, onClose, onOpenCommunity }: AboutDialogPro
   const [showFallbackDownload, setShowFallbackDownload] = useState(false);
   const [feedbackMenuOpen, setFeedbackMenuOpen] = useState(false);
   const feedbackMenuRef = useRef<HTMLDivElement>(null);
+  // 存储值约定：null（未操作）| "starred"（已点 Star，永久隐藏）| "<version>"（当前版本已关闭，升级新版本后重新出现）
+  const [starBannerState, setStarBannerState] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(STAR_BANNER_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  });
+
+  const isVersionReady = appVersion !== "...";
+  const showStarBanner =
+    isVersionReady &&
+    starBannerState !== "starred" &&
+    starBannerState !== appVersion;
+
+  const handleDismissStarBanner = () => {
+    if (!isVersionReady) return;
+    setStarBannerState(appVersion);
+    try {
+      localStorage.setItem(STAR_BANNER_STORAGE_KEY, appVersion);
+    } catch {}
+  };
+
+  const handleClickStarBanner = () => {
+    openUrl("https://github.com/VipBeCool/SkillHub").catch(console.error);
+    setStarBannerState("starred");
+    try {
+      localStorage.setItem(STAR_BANNER_STORAGE_KEY, "starred");
+    } catch {}
+  };
 
   const { notes, releaseDate, releaseUrl, isLoadingNotes } = useResolvedReleaseNotes(update);
 
@@ -372,7 +411,7 @@ export function AboutDialog({ isOpen, onClose, onOpenCommunity }: AboutDialogPro
             />
           )}
 
-          <div className="grid grid-cols-3 gap-2.5 w-full mb-5">
+          <div className={`grid grid-cols-3 gap-2.5 w-full ${showStarBanner ? "mb-3" : "mb-5"}`}>
             <AboutCard
               icon={<User className="w-4 h-4" strokeWidth={1.75} />}
               title="作者"
@@ -470,6 +509,34 @@ export function AboutDialog({ isOpen, onClose, onOpenCommunity }: AboutDialogPro
               )}
             </div>
           </div>
+
+          {showStarBanner && (
+            <div className="w-full mb-4 px-3 py-2 rounded-xl border border-amber-200/75 dark:border-amber-400/20 bg-gradient-to-r from-amber-50/85 via-orange-50/45 to-amber-50/75 dark:from-amber-500/[0.09] dark:via-orange-500/[0.05] dark:to-amber-500/[0.08] flex items-center gap-2 group/star">
+              <div className="relative flex items-center justify-center w-5 h-5 shrink-0">
+                <span className="absolute inset-0 rounded-full bg-amber-400/35 blur-[3px] pointer-events-none animate-star-halo" />
+                <Star className="w-4 h-4 fill-amber-400 text-amber-500 animate-star-twinkle group-hover/star:scale-115 transition-transform relative z-10" />
+              </div>
+              <span className="text-[12px] font-medium text-[var(--foreground)]/85 flex-1 min-w-0 truncate">
+                觉得好用？请点个 Star 支持
+              </span>
+              <button
+                type="button"
+                onClick={handleClickStarBanner}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/95 dark:bg-white/10 hover:bg-white dark:hover:bg-white/15 border border-black/[0.08] dark:border-white/[0.12] text-[11.5px] font-medium text-[var(--foreground)] shadow-2xs transition-all active:scale-95 shrink-0 cursor-pointer"
+              >
+                <GithubIcon className="w-3.5 h-3.5 text-[var(--color-muted)]" />
+                <span>去点 Star</span>
+              </button>
+              <button
+                type="button"
+                aria-label="关闭提示"
+                onClick={handleDismissStarBanner}
+                className="p-1 -mr-1 rounded-md text-[var(--color-muted)]/75 hover:text-[var(--foreground)] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           <button 
             onClick={onClose}

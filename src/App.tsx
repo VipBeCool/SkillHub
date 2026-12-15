@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen, emit, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { HardDrive, Settings, Search, Plus, RefreshCw, ChevronRight, ChevronDown, X, LayoutGrid, Rows3, Grip, Sparkles, Globe, FolderX, FolderSearch, Trash2, Info, Folder, FolderPlus, Copy, Link as LinkIcon, Check, Minus, Download, FileArchive, MessageSquareQuote, Store, FileCode, CheckSquare, Star, Clock, Tag, ExternalLink, Users, SlidersHorizontal, Edit2, PanelLeftClose, Trophy, FolderGit2, PackageCheck } from "lucide-react";
+import { HardDrive, Settings, Search, Plus, RefreshCw, ChevronRight, ChevronDown, X, LayoutGrid, Rows3, Grip, List, Sparkles, Globe, FolderX, FolderSearch, Trash2, Info, Folder, FolderPlus, Copy, Link as LinkIcon, Check, Minus, Download, FileArchive, MessageSquareQuote, Store, FileCode, CheckSquare, Star, Clock, Tag, ExternalLink, Users, SlidersHorizontal, Edit2, PanelLeftClose, PanelLeftOpen, Trophy, FolderGit2, PackageCheck } from "lucide-react";
 import { open } from '@tauri-apps/plugin-dialog';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { AddRepositoryDialog } from "./components/library/AddRepositoryDialog";
@@ -20,6 +20,7 @@ import { SearchModal } from "./components/search/SearchModal";
 import { RepoCard } from "./components/skill/RepoCard";
 import { SkillCard } from "./components/skill/SkillCard";
 import { CategorizedView } from "./components/skill/CategorizedView";
+import { SkillListView, SkillFlatListView } from "./components/skill/SkillListView";
 import { CloningCard } from "./components/skill/CloningCard";
 import { CloneProgressModal } from "./components/skill/CloneProgressModal";
 import { ToastContainer, showToast } from "./components/ui/Toast";
@@ -29,8 +30,10 @@ import { CommunityModal } from "./components/ui/CommunityModal";
 import { UpdateNotifier } from "./components/ui/UpdateNotifier";
 import { QuickLookModal } from "./components/ui/QuickLookModal";
 import { InspectorPanel } from "./components/inspector/InspectorPanel";
+import { SidebarResizeHandle } from "./components/ui/SidebarResizeHandle";
 import { ContextMenu, useContextMenu } from "./components/ui/ContextMenu";
 import type { ContextMenuItem } from "./components/ui/ContextMenu";
+import { AgentBrandIcon } from "./components/agent/AgentBrandIcon";
 import { TagManagerModal } from "./components/ui/TagManagerModal";
 import {
   computeTagStats,
@@ -53,6 +56,7 @@ import {
   setReposStarredBatch,
   toggleRepoStarred,
 } from "./utils/favoriteStore";
+import { getSkillFolderPath } from "./utils/skillPath";
 import { getNextElement } from "./utils/navigation";
 import { Skill, SourceDirectory, AgentConfig, SyncRecord, GroupedRepo, PromptGroup, Prompt, CloningRepo } from "./types";
 import { PromptModule, PromptSidebarNav, PromptFilter } from "./PromptModule";
@@ -286,8 +290,26 @@ function App() {
   const [openWithApps, setOpenWithApps] = useState<{ name: string, path: string, icon_base64?: string }[]>([]);
   const [groupedRepos, setGroupedRepos] = useState<GroupedRepo[]>([]);
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
-  const [isLeftSidebarOpen, setIsLeftSidebarOpen] = useState(true);
+  const [isLeftSidebarOpen, setIsLeftSidebarOpen] = useState(() => {
+    const saved = localStorage.getItem('skillhub_left_sidebar_open');
+    return saved === null ? true : saved === 'true';
+  });
+  const [leftSidebarWidth, setLeftSidebarWidth] = useState(() => {
+    const saved = Number(localStorage.getItem('skillhub_left_sidebar_width'));
+    return Number.isFinite(saved) && saved >= 256 && saved <= 450 ? saved : 256;
+  });
+  const [rightSidebarWidth, setRightSidebarWidth] = useState(() => {
+    const saved = Number(localStorage.getItem('skillhub_right_sidebar_width'));
+    return Number.isFinite(saved) && saved >= 256 && saved <= 450 ? saved : 256;
+  });
+  const [isLeftPeekOpen, setIsLeftPeekOpen] = useState(false);
+  const [isRightPeekOpen, setIsRightPeekOpen] = useState(false);
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const [windowWidth, setWindowWidth] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280
+  );
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [settingsDefaultTab, setSettingsDefaultTab] = useState<"general" | "agent" | "backup" | "store">("general");
   const [isAboutOpen, setIsAboutOpen] = useState(false);
   const [isCommunityOpen, setIsCommunityOpen] = useState(false);
   const [communityDefaultTab, setCommunityDefaultTab] = useState<"qq" | "wechat">("qq");
@@ -424,7 +446,231 @@ function App() {
   const [selectedSkillIds, setSelectedSkillIds] = useState<Set<string>>(new Set());
   const [lastSelectedRepoId, setLastSelectedRepoId] = useState<string | null>(null);
   const [lastSelectedSkillId, setLastSelectedSkillId] = useState<string | null>(null);
-  const [isInspectorOpen, setIsInspectorOpen] = useState(true);
+  const [isInspectorOpen, setIsInspectorOpen] = useState(() => {
+    const saved = localStorage.getItem('skillhub_right_sidebar_open');
+    return saved === null ? true : saved === 'true';
+  });
+
+  // 持久化左右边栏显示状态，并在固定展开时自动关闭临时滑出态
+  useEffect(() => {
+    localStorage.setItem('skillhub_left_sidebar_open', String(isLeftSidebarOpen));
+    if (isLeftSidebarOpen) setIsLeftPeekOpen(false);
+  }, [isLeftSidebarOpen]);
+
+  useEffect(() => {
+    localStorage.setItem('skillhub_right_sidebar_open', String(isInspectorOpen));
+    if (isInspectorOpen) setIsRightPeekOpen(false);
+  }, [isInspectorOpen]);
+
+  useEffect(() => {
+    const onResize = () => setWindowWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const hasRightSidebar = currentTabModule === 'skills' || currentTabModule === 'prompts';
+
+  useEffect(() => {
+    if (!hasRightSidebar) setIsRightPeekOpen(false);
+  }, [hasRightSidebar]);
+
+  // 动态保护中间主区域最小可用宽度（>= 440px）；左右边栏统一为 256px ~ 450px
+  const { effectiveLeftWidth, effectiveRightWidth, leftDynamicMax, rightDynamicMax } = useMemo(() => {
+    const LEFT_MIN = 256;
+    const LEFT_MAX = 450;
+    const RIGHT_MIN = 256;
+    const RIGHT_MAX = 450;
+    const CENTER_MIN = 440;
+
+    const leftPinned = isLeftSidebarOpen;
+    const rightPinned = hasRightSidebar && isInspectorOpen;
+    let l = Math.max(LEFT_MIN, Math.min(LEFT_MAX, leftSidebarWidth));
+    let r = Math.max(RIGHT_MIN, Math.min(RIGHT_MAX, rightSidebarWidth));
+
+    if (leftPinned && rightPinned) {
+      const budget = Math.max(LEFT_MIN + RIGHT_MIN, windowWidth - CENTER_MIN);
+      if (l + r > budget) {
+        const overflow = l + r - budget;
+        const leftFlex = l - LEFT_MIN;
+        const rightFlex = r - RIGHT_MIN;
+        const totalFlex = leftFlex + rightFlex;
+        if (totalFlex > 0) {
+          l = Math.max(LEFT_MIN, Math.round(l - (overflow * leftFlex) / totalFlex));
+          r = Math.max(RIGHT_MIN, Math.round(r - (overflow * rightFlex) / totalFlex));
+        }
+      }
+    } else if (leftPinned) {
+      l = Math.max(LEFT_MIN, Math.min(l, Math.max(LEFT_MIN, windowWidth - CENTER_MIN)));
+    } else if (rightPinned) {
+      r = Math.max(RIGHT_MIN, Math.min(r, Math.max(RIGHT_MIN, windowWidth - CENTER_MIN)));
+    }
+
+    const lMax = Math.max(
+      LEFT_MIN,
+      Math.min(LEFT_MAX, windowWidth - (rightPinned ? r : 0) - CENTER_MIN)
+    );
+    const rMax = Math.max(
+      RIGHT_MIN,
+      Math.min(RIGHT_MAX, windowWidth - (leftPinned ? l : 0) - CENTER_MIN)
+    );
+
+    return {
+      effectiveLeftWidth: l,
+      effectiveRightWidth: r,
+      leftDynamicMax: lMax,
+      rightDynamicMax: rMax,
+    };
+  }, [windowWidth, isLeftSidebarOpen, isInspectorOpen, hasRightSidebar, leftSidebarWidth, rightSidebarWidth]);
+
+  // 参考 Notion 的隐藏边栏边缘悬停临时滑出控制（采用全局 mousemove 探测，绝不遮挡滚动条或边缘点击）
+  const leftPeekOpenTimerRef = useRef<number | null>(null);
+  const leftPeekCloseTimerRef = useRef<number | null>(null);
+  const rightPeekOpenTimerRef = useRef<number | null>(null);
+  const rightPeekCloseTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const clearTimer = (ref: React.MutableRefObject<number | null>) => {
+      if (ref.current !== null) {
+        window.clearTimeout(ref.current);
+        ref.current = null;
+      }
+    };
+
+    const hasActiveModal = () =>
+      Boolean(
+        isSettingsOpen ||
+        isAboutOpen ||
+        isCommunityOpen ||
+        isSearchModalOpen ||
+        isAddDialogOpen ||
+        quickLookOpen ||
+        document.querySelector('.modal-backdrop')
+      );
+
+    const handleMouseMove = (e: MouseEvent) => {
+      if (isResizingSidebar) return;
+
+      // 按住鼠标拖动（滚动条、框选、拖拽卡片）时不触发边缘滑出
+      if (e.buttons !== 0 || hasActiveModal()) {
+        clearTimer(leftPeekOpenTimerRef);
+        clearTimer(rightPeekOpenTimerRef);
+        return;
+      }
+
+      // 左侧边栏隐藏时的悬停滑出与移出收起
+      if (!isLeftSidebarOpen) {
+        if (!isLeftPeekOpen) {
+          if (e.clientX <= 10 && e.clientY >= 44) {
+            if (leftPeekOpenTimerRef.current === null) {
+              leftPeekOpenTimerRef.current = window.setTimeout(() => {
+                leftPeekOpenTimerRef.current = null;
+                setIsLeftPeekOpen(true);
+              }, 140);
+            }
+          } else {
+            clearTimer(leftPeekOpenTimerRef);
+          }
+        } else {
+          const activeEl = document.activeElement as HTMLElement | null;
+          const isEditingInsideLeft =
+            Boolean(activeEl?.closest('.sidebar-container')) &&
+            (activeEl?.tagName === 'INPUT' || activeEl?.tagName === 'TEXTAREA');
+          const hasLeftKeepOpen = Boolean(
+            document.querySelector('[data-peek-keep-open="left"], [data-peek-keep-open="both"]')
+          );
+          const insideLeftZone = e.clientX <= effectiveLeftWidth + 16 && e.clientY >= 36;
+
+          if (insideLeftZone || hasLeftKeepOpen || isEditingInsideLeft) {
+            clearTimer(leftPeekCloseTimerRef);
+          } else if (leftPeekCloseTimerRef.current === null) {
+            leftPeekCloseTimerRef.current = window.setTimeout(() => {
+              leftPeekCloseTimerRef.current = null;
+              setIsLeftPeekOpen(false);
+            }, 220);
+          }
+        }
+      }
+
+      // 右侧检查器隐藏时的悬停滑出与移出收起（仅技能与提示词模块启用）
+      if (hasRightSidebar && !isInspectorOpen) {
+        if (!isRightPeekOpen) {
+          if (window.innerWidth - e.clientX <= 10 && e.clientY >= 44) {
+            if (rightPeekOpenTimerRef.current === null) {
+              rightPeekOpenTimerRef.current = window.setTimeout(() => {
+                rightPeekOpenTimerRef.current = null;
+                setIsRightPeekOpen(true);
+              }, 160);
+            }
+          } else {
+            clearTimer(rightPeekOpenTimerRef);
+          }
+        } else {
+          const activeEl = document.activeElement as HTMLElement | null;
+          const isEditingInsideRight =
+            Boolean(activeEl?.closest('.right-sidebar-shell')) &&
+            (activeEl?.tagName === 'INPUT' || activeEl?.tagName === 'TEXTAREA');
+          const hasRightKeepOpen = Boolean(
+            document.querySelector('[data-peek-keep-open="right"], [data-peek-keep-open="both"]')
+          );
+          const insideRightZone = e.clientX >= window.innerWidth - effectiveRightWidth - 16 && e.clientY >= 36;
+
+          if (insideRightZone || hasRightKeepOpen || isEditingInsideRight) {
+            clearTimer(rightPeekCloseTimerRef);
+          } else if (rightPeekCloseTimerRef.current === null) {
+            rightPeekCloseTimerRef.current = window.setTimeout(() => {
+              rightPeekCloseTimerRef.current = null;
+              setIsRightPeekOpen(false);
+            }, 220);
+          }
+        }
+      }
+    };
+
+    const handleDocMouseLeave = () => {
+      clearTimer(leftPeekOpenTimerRef);
+      clearTimer(rightPeekOpenTimerRef);
+      if (isLeftPeekOpen && !document.querySelector('[data-peek-keep-open="left"], [data-peek-keep-open="both"]')) {
+        clearTimer(leftPeekCloseTimerRef);
+        leftPeekCloseTimerRef.current = window.setTimeout(() => {
+          leftPeekCloseTimerRef.current = null;
+          setIsLeftPeekOpen(false);
+        }, 260);
+      }
+      if (isRightPeekOpen && !document.querySelector('[data-peek-keep-open="right"], [data-peek-keep-open="both"]')) {
+        clearTimer(rightPeekCloseTimerRef);
+        rightPeekCloseTimerRef.current = window.setTimeout(() => {
+          rightPeekCloseTimerRef.current = null;
+          setIsRightPeekOpen(false);
+        }, 260);
+      }
+    };
+
+    window.addEventListener('mousemove', handleMouseMove, { passive: true });
+    document.addEventListener('mouseleave', handleDocMouseLeave);
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mouseleave', handleDocMouseLeave);
+      clearTimer(leftPeekOpenTimerRef);
+      clearTimer(leftPeekCloseTimerRef);
+      clearTimer(rightPeekOpenTimerRef);
+      clearTimer(rightPeekCloseTimerRef);
+    };
+  }, [
+    isLeftSidebarOpen,
+    isLeftPeekOpen,
+    isInspectorOpen,
+    isRightPeekOpen,
+    hasRightSidebar,
+    effectiveLeftWidth,
+    effectiveRightWidth,
+    isResizingSidebar,
+    isSettingsOpen,
+    isAboutOpen,
+    isCommunityOpen,
+    isSearchModalOpen,
+    isAddDialogOpen,
+    quickLookOpen,
+  ]);
 
   // Prompt 模块状态（提升，供 App 侧边栏和 PromptModule 共享）
   const promptFilter = (currentTab?.context?.promptFilter as PromptFilter) || "all";
@@ -524,7 +770,7 @@ function App() {
 
   const [isSyncingAll, setIsSyncingAll] = useState(false);
   const isSyncingAllRef = useRef(false);
-  const handleSyncAllRef = useRef<(isManual?: boolean, dirsToSync?: SourceDirectory[]) => Promise<void>>(async () => {});
+  const handleSyncAllRef = useRef<(isManual?: boolean, dirsToSync?: SourceDirectory[]) => Promise<void>>(async () => { });
   const isUpdatingReposRef = useRef(false);
   const isCheckingAllInstalledRef = useRef(false);
   const [isRetryingMissing, setIsRetryingMissing] = useState(false);
@@ -537,7 +783,24 @@ function App() {
   const [isFileDraggingOver, setIsFileDraggingOver] = useState(false);
   const mainContentRef = useRef<HTMLDivElement>(null);
   const [loadingText, setLoadingText] = useState("SkillHub载入中…");
-  const [viewMode, setViewMode] = useState<'grid' | 'categorized'>('categorized');
+  const [viewMode, setViewModeState] = useState<'categorized' | 'grid' | 'list'>(() => {
+    const saved = localStorage.getItem('skillhub_view_mode');
+    if (saved === 'categorized' || saved === 'grid' || saved === 'list') {
+      return saved;
+    }
+    return 'categorized';
+  });
+  // 记录最近一次非列表视图模式，便于在技能包内从列表切回卡片时还原用户偏好
+  const lastNonListViewModeRef = useRef<'categorized' | 'grid'>(
+    viewMode === 'grid' ? 'grid' : 'categorized'
+  );
+  const setViewMode = useCallback((mode: 'categorized' | 'grid' | 'list') => {
+    if (mode !== 'list') {
+      lastNonListViewModeRef.current = mode;
+    }
+    setViewModeState(mode);
+    localStorage.setItem('skillhub_view_mode', mode);
+  }, []);
   const skillLibrarySelectorRef = useRef<SkillLibrarySelectorRef>(null);
   const isDraggingRef = useRef(false);
 
@@ -582,7 +845,7 @@ function App() {
       localStorage.removeItem("skillhub_selected_workspace");
       invoke("refresh_app_menu", { selectedId: null }).catch(console.error);
     }
-    emit("skillhub:workspace-changed", { id }).catch(() => {});
+    emit("skillhub:workspace-changed", { id }).catch(() => { });
     navigateTo('skill-home', '技能库', { ...currentTab?.context, filter: 'all', selectedTag: 'all', activeView: 'all', repoId: undefined });
   };
 
@@ -603,7 +866,8 @@ function App() {
         selectedId: localStorage.getItem("skillhub_selected_workspace")
       }).catch(console.error);
       setGroupedRepos(fetchedRepos);
-      setAgents(fetchedAgents);
+      // 仅将已启用的客户端注入技能同步候选与界面显示
+      setAgents(fetchedAgents.filter(a => a.is_enabled !== false));
       setSyncRecords(allSyncs.flat());
       setLibraryRefreshNonce(n => n + 1);
 
@@ -705,6 +969,7 @@ function App() {
       } else if (action === "merge_library") {
         setIsMergeModalOpen(true);
       } else if (action === "prefs") {
+        setSettingsDefaultTab("general");
         setIsSettingsOpen(true);
       } else if (action === "clear_history") {
         showToast("暂不支持该操作");
@@ -847,18 +1112,35 @@ function App() {
       });
     }).then(un => unlistenCloneProgress = un);
 
+    let unlistenDataChanged: UnlistenFn | null = null;
+    let diskSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+    listen<{ scope?: string; reason?: string }>("skillhub:data-changed", (event) => {
+      const { scope, reason } = event.payload || {};
+      // 当后台自动磁盘感知检测到本地技能库目录有手动拷贝/删改时，防抖刷新主窗口列表
+      if ((scope === "skills" || scope === "all") && reason === "disk-sync") {
+        if (diskSyncTimer) clearTimeout(diskSyncTimer);
+        diskSyncTimer = setTimeout(() => {
+          fetchData();
+        }, 200);
+      }
+    }).then(un => unlistenDataChanged = un);
+
     listen("open-preferences", () => {
       getCurrentWindow().unminimize();
       getCurrentWindow().setFocus();
+      setSettingsDefaultTab("general");
       setIsSettingsOpen(true);
     }).then(un => unlistenPrefs = un);
 
     return () => {
       if (interval) clearInterval(interval);
+      if (diskSyncTimer) clearTimeout(diskSyncTimer);
       window.removeEventListener('skillhub_general_settings_changed', handleGeneralSettingsChanged);
       if (unlisten) unlisten();
       if (unlistenPrefs) unlistenPrefs();
       if (unlistenCloneProgress) unlistenCloneProgress();
+      if (unlistenDataChanged) unlistenDataChanged();
       isDragDropMounted = false;
       // We do NOT call unlistenDragDrop() because in Tauri v2, unlistening the drag-drop event
       // can sometimes globally disable drag-drop for the webview due to a race condition in StrictMode.
@@ -870,8 +1152,8 @@ function App() {
   const handleCopyPath = async (e: React.MouseEvent, skill: Skill) => {
     e.stopPropagation();
     try {
-      await navigator.clipboard.writeText(skill.local_path);
-      showToast("skill文件路径已复制到剪切板");
+      await navigator.clipboard.writeText(getSkillFolderPath(skill));
+      showToast("路径已复制");
     } catch (err) {
       console.error(err);
     }
@@ -1188,12 +1470,12 @@ function App() {
           matchedSkill =
             (subLower
               ? repo.skills.find(s => {
-                  const normLocal = s.local_path.replace(/\\/g, '/').toLowerCase();
-                  return (
-                    normLocal.includes(`/${subLower}/`) ||
-                    normLocal.endsWith(`/${subLower}`)
-                  );
-                })
+                const normLocal = s.local_path.replace(/\\/g, '/').toLowerCase();
+                return (
+                  normLocal.includes(`/${subLower}/`) ||
+                  normLocal.endsWith(`/${subLower}`)
+                );
+              })
               : undefined) ||
             repo.skills.find(s => s.name.toLowerCase() === skLower);
         }
@@ -1224,7 +1506,7 @@ function App() {
       if (targetWsId && targetWsId !== selectedWorkspaceId) {
         setSelectedWorkspaceId(targetWsId);
         invoke("refresh_app_menu", { selectedId: targetWsId }).catch(console.error);
-        emit("skillhub:workspace-changed", { id: targetWsId }).catch(() => {});
+        emit("skillhub:workspace-changed", { id: targetWsId }).catch(() => { });
       }
 
       setActiveModuleState('skills');
@@ -1320,7 +1602,7 @@ function App() {
         if (msg === '已是最新') {
           showToast(`「${displayName}」已是最新版本`, 'info');
         } else {
-          await invoke('rescan_directory', { path: localPath }).catch(() => {});
+          await invoke('rescan_directory', { path: localPath }).catch(() => { });
           await fetchData();
           showToast(`「${displayName}」已更新至最新版本`, 'success');
         }
@@ -1382,7 +1664,7 @@ function App() {
 
         if (dirsToRescan.size > 0) {
           for (const dirPath of dirsToRescan) {
-            await invoke('rescan_directory', { path: dirPath }).catch(() => {});
+            await invoke('rescan_directory', { path: dirPath }).catch(() => { });
           }
           await fetchData();
         } else if (updatedCount > 0) {
@@ -1992,6 +2274,7 @@ function App() {
           return {
             id: `quick_repo_tag_${t.name}`,
             label: `#${t.name}`,
+            iconFullOpacity: allHave || someHave || Boolean(t.isStarred),
             icon: allHave
               ? <Check size={14} className="text-[var(--color-primary)]" />
               : someHave
@@ -2041,6 +2324,7 @@ function App() {
           return {
             id: `quick_tag_${t.name}`,
             label: `#${t.name}`,
+            iconFullOpacity: allHave || someHave || Boolean(t.isStarred),
             icon: allHave
               ? <Check size={14} className="text-[var(--color-primary)]" />
               : someHave
@@ -2137,8 +2421,8 @@ function App() {
         else newSet.add(repo.id);
       } else if (e?.shiftKey && lastSelectedRepoId) {
         let allIds = filteredGroupedRepos.map(r => r.id);
-        if (viewMode === 'categorized') {
-          // CategorizedView 先渲染 collection，再渲染单技能
+        if (viewMode === 'categorized' || viewMode === 'list') {
+          // 分组视图与列表视图均先渲染 collection，再渲染单技能
           const collections = filteredGroupedRepos.filter(r => r.repo_type === 'collection');
           const singles = filteredGroupedRepos.filter(r => r.repo_type !== 'collection');
           allIds = [...collections, ...singles].map(r => r.id);
@@ -2166,7 +2450,7 @@ function App() {
     // 只在单选或追加选时更新 anchor，或者跨分组导致了重新单选
     if (!e?.shiftKey) {
       setLastSelectedRepoId(repo.id);
-    } else if (e?.shiftKey && lastSelectedRepoId && viewMode === 'categorized') {
+    } else if (e?.shiftKey && lastSelectedRepoId && (viewMode === 'categorized' || viewMode === 'list')) {
       const lastRepo = filteredGroupedRepos.find(r => r.id === lastSelectedRepoId);
       if (lastRepo && (lastRepo.repo_type === 'collection') !== (repo.repo_type === 'collection')) {
         setLastSelectedRepoId(repo.id);
@@ -2429,42 +2713,67 @@ function App() {
         }];
       })(),
       buildRepoTagSubmenu(targetRepos),
-      ...(agents.length > 0 ? [
-        { id: 'sep1', label: '', separator: true },
-        {
-          id: 'sync_to_agent',
-          label: isMulti ? `将 ${targetRepos.length} 个仓库同步至 Agent` : '同步至 AI Agent',
-          icon: <LinkIcon size={14} />,
-          children: agents.map(agent => {
-            const syncedCount = targetRepos.flatMap(r => r.skills).filter(skill => syncRecords.some(sr => sr.skill_id === skill.id && sr.agent_id === agent.id)).length;
-            return {
-              id: `sync_${agent.id}`,
-              label: agent.display_name,
-              icon: syncedCount > 0 ? <Check size={14} className="text-[var(--color-primary)]" /> : undefined,
-              onClick: async () => {
-                try {
-                  if (syncedCount > 0) {
-                    for (const r of targetRepos) {
-                      for (const skill of r.skills) {
-                        await invoke('unsync_skill', { skillId: skill.id, agentId: agent.id });
+      { id: 'sep1', label: '', separator: true },
+      {
+        id: 'sync_to_agent',
+        label: isMulti ? `将 ${targetRepos.length} 个仓库同步至 Agent` : '同步至 Agent',
+        icon: <LinkIcon size={14} />,
+        children: agents.length > 0
+          ? [
+              ...agents.map(agent => {
+                const syncedCount = targetRepos.flatMap(r => r.skills).filter(skill => syncRecords.some(sr => sr.skill_id === skill.id && sr.agent_id === agent.id)).length;
+                return {
+                  id: `sync_${agent.id}`,
+                  label: agent.display_name,
+                  icon: <AgentBrandIcon agent={agent} size={15} />,
+                  iconFullOpacity: true,
+                  trailing: syncedCount > 0 ? <Check size={14} className="text-[var(--color-primary)]" /> : undefined,
+                  onClick: async () => {
+                    try {
+                      if (syncedCount > 0) {
+                        for (const r of targetRepos) {
+                          for (const skill of r.skills) {
+                            await invoke('unsync_skill', { skillId: skill.id, agentId: agent.id });
+                          }
+                        }
+                        showToast(isMulti ? `已批量取消同步至 ${agent.display_name}` : `已取消同步 "${repo.name}" 至 ${agent.display_name}`);
+                      } else {
+                        for (const r of targetRepos) {
+                          for (const skill of r.skills) {
+                            const isAlreadySynced = syncRecords.some(sr => sr.skill_id === skill.id && sr.agent_id === agent.id);
+                            if (!isAlreadySynced) await invoke('sync_skill', { skillId: skill.id, agentId: agent.id });
+                          }
+                        }
+                        showToast(isMulti ? `已批量同步至 ${agent.display_name}` : `已同步 "${repo.name}" 至 ${agent.display_name}`);
                       }
-                    }
-                    showToast(isMulti ? `已批量取消同步至 ${agent.display_name}` : `已取消同步 "${repo.name}" 至 ${agent.display_name}`);
-                  } else {
-                    for (const r of targetRepos) {
-                      for (const skill of r.skills) {
-                        const isAlreadySynced = syncRecords.some(sr => sr.skill_id === skill.id && sr.agent_id === agent.id);
-                        if (!isAlreadySynced) await invoke('sync_skill', { skillId: skill.id, agentId: agent.id });
-                      }
-                    }
-                    showToast(isMulti ? `已批量同步至 ${agent.display_name}` : `已同步 "${repo.name}" 至 ${agent.display_name}`);
+                      fetchData();
+                    } catch (e) { showToast(`操作失败: ${e}`, 'error'); }
                   }
-                  fetchData();
-                } catch (e) { showToast(`操作失败: ${e}`, 'error'); }
+                };
+              }),
+              { id: 'sync_manage_sep', label: '', separator: true },
+              {
+                id: 'manage_agents',
+                label: '管理 AI Agent...',
+                icon: <SlidersHorizontal size={14} />,
+                onClick: () => {
+                  setSettingsDefaultTab('agent');
+                  setIsSettingsOpen(true);
+                }
               }
-            };
-          })
-        }] : []),
+            ]
+          : [
+              {
+                id: 'configure_agents',
+                label: '配置 AI Agent...',
+                icon: <Plus size={14} />,
+                onClick: () => {
+                  setSettingsDefaultTab('agent');
+                  setIsSettingsOpen(true);
+                }
+              }
+            ]
+      },
       { id: 'sep2', label: '', separator: true },
       {
         id: 'export',
@@ -2610,7 +2919,7 @@ function App() {
       },
       {
         id: 'copy_path', label: isMulti ? `复制 ${targetSkills.length} 个路径` : '复制路径', icon: <Copy size={14} />, onClick: () => {
-          navigator.clipboard.writeText(targetSkills.map(s => s.local_path).join('\n'));
+          navigator.clipboard.writeText(targetSkills.map(s => getSkillFolderPath(s)).join('\n'));
           showToast(isMulti ? '多个路径已复制' : '路径已复制');
         }
       },
@@ -2622,39 +2931,63 @@ function App() {
         onClick: () => handleSetSkillsFavoriteBatch(targetSkills.map(s => s.id), !targetSkills.every(s => s.is_favorite)),
       },
       buildSkillTagSubmenu(targetSkills),
-      ...(agents.length > 0 ? [
-        { id: 'sep1', label: '', separator: true },
-        {
-          id: 'sync_to_agent',
-          label: isMulti ? `将 ${targetSkills.length} 个技能同步至 Agent` : '同步至 AI Agent',
-          icon: <LinkIcon size={14} />,
-          children: agents.map(agent => {
-            const syncedCount = targetSkills.filter(s => syncRecords.some(sr => sr.skill_id === s.id && sr.agent_id === agent.id)).length;
-            return {
-              id: `sync_${agent.id}`,
-              label: agent.display_name,
-              icon: syncedCount > 0 ? <Check size={14} className="text-[var(--color-primary)]" /> : undefined,
-              onClick: async () => {
-                try {
-                  if (syncedCount > 0) {
-                    for (const s of targetSkills) {
-                      await invoke('unsync_skill', { skillId: s.id, agentId: agent.id });
-                    }
-                    showToast(isMulti ? `已批量取消同步至 ${agent.display_name}` : `已取消同步至 ${agent.display_name}`);
-                  } else {
-                    for (const s of targetSkills) {
-                      const isAlreadySynced = syncRecords.some(sr => sr.skill_id === s.id && sr.agent_id === agent.id);
-                      if (!isAlreadySynced) await invoke('sync_skill', { skillId: s.id, agentId: agent.id });
-                    }
-                    showToast(isMulti ? `已批量同步至 ${agent.display_name}` : `已同步至 ${agent.display_name}`);
+      { id: 'sep1', label: '', separator: true },
+      {
+        id: 'sync_to_agent',
+        label: isMulti ? `将 ${targetSkills.length} 个技能同步至 Agent` : '同步至 Agent',
+        icon: <LinkIcon size={14} />,
+        children: agents.length > 0
+          ? [
+              ...agents.map(agent => {
+                const syncedCount = targetSkills.filter(s => syncRecords.some(sr => sr.skill_id === s.id && sr.agent_id === agent.id)).length;
+                return {
+                  id: `sync_${agent.id}`,
+                  label: agent.display_name,
+                  icon: <AgentBrandIcon agent={agent} size={15} />,
+                  iconFullOpacity: true,
+                  trailing: syncedCount > 0 ? <Check size={14} className="text-[var(--color-primary)]" /> : undefined,
+                  onClick: async () => {
+                    try {
+                      if (syncedCount > 0) {
+                        for (const s of targetSkills) {
+                          await invoke('unsync_skill', { skillId: s.id, agentId: agent.id });
+                        }
+                        showToast(isMulti ? `已批量取消同步至 ${agent.display_name}` : `已取消同步至 ${agent.display_name}`);
+                      } else {
+                        for (const s of targetSkills) {
+                          const isAlreadySynced = syncRecords.some(sr => sr.skill_id === s.id && sr.agent_id === agent.id);
+                          if (!isAlreadySynced) await invoke('sync_skill', { skillId: s.id, agentId: agent.id });
+                        }
+                        showToast(isMulti ? `已批量同步至 ${agent.display_name}` : `已同步至 ${agent.display_name}`);
+                      }
+                      fetchData();
+                    } catch (e) { showToast(`操作失败: ${e}`, 'error'); }
                   }
-                  fetchData();
-                } catch (e) { showToast(`操作失败: ${e}`, 'error'); }
+                };
+              }),
+              { id: 'sync_manage_sep', label: '', separator: true },
+              {
+                id: 'manage_agents',
+                label: '管理 AI Agent...',
+                icon: <SlidersHorizontal size={14} />,
+                onClick: () => {
+                  setSettingsDefaultTab('agent');
+                  setIsSettingsOpen(true);
+                }
               }
-            };
-          })
-        }
-      ] : []),
+            ]
+          : [
+              {
+                id: 'configure_agents',
+                label: '配置 AI Agent...',
+                icon: <Plus size={14} />,
+                onClick: () => {
+                  setSettingsDefaultTab('agent');
+                  setIsSettingsOpen(true);
+                }
+              }
+            ]
+      },
     ];
   }, [agents, selectedSkillIds, filteredGroupedRepos, baseScopedRepos, matchedExtraSubSkills, selectedRepoId, syncRecords, handleViewInStore, buildSkillTagSubmenu, handleSetSkillsFavoriteBatch]);
 
@@ -2755,7 +3088,14 @@ function App() {
         } else if (e.key === '\\') {
           e.preventDefault();
           setIsLeftSidebarOpen(prev => !prev);
+        } else if (e.key === '/' && hasRightSidebar) {
+          e.preventDefault();
+          setIsInspectorOpen(prev => !prev);
         }
+      }
+      if (e.key === 'Escape' && (isLeftPeekOpen || isRightPeekOpen)) {
+        setIsLeftPeekOpen(false);
+        setIsRightPeekOpen(false);
       }
       if (activeModule !== 'skills') return;
       // Esc 取消选中或取消删除对话框
@@ -2936,7 +3276,10 @@ function App() {
     canGoForward,
     tabGoBack,
     tabGoForward,
-    selectedWorkspaceId
+    selectedWorkspaceId,
+    hasRightSidebar,
+    isLeftPeekOpen,
+    isRightPeekOpen
   ]);
 
 
@@ -3035,42 +3378,83 @@ function App() {
     return <>{wsLabel}{countBadge}</>;
   };
 
-  return (
-    <div className="flex h-screen w-full bg-[var(--color-background)] text-[var(--foreground)] overflow-hidden font-sans">
+  const isLeftVisible = isLeftSidebarOpen || isLeftPeekOpen;
+  const isLeftPeeking = !isLeftSidebarOpen && isLeftPeekOpen;
+  const isRightVisible = hasRightSidebar && (isInspectorOpen || isRightPeekOpen);
+  const isRightPeeking = hasRightSidebar && !isInspectorOpen && isRightPeekOpen;
 
-      {isLeftSidebarOpen && (
+  return (
+    <div className="flex h-screen w-full bg-[var(--color-background)] text-[var(--foreground)] overflow-hidden font-sans relative">
+
+      {isLeftVisible && (
         <div
-          className="w-64 bg-transparent flex flex-col h-full shrink-0 relative z-20 text-[13px] border-r border-[var(--color-border)] sidebar-container"
+          style={{ width: effectiveLeftWidth }}
+          className={
+            isLeftPeeking
+              ? 'fixed left-0 top-[44px] bottom-3 z-[60] flex flex-col text-[13px] rounded-r-xl border border-l-0 border-black/[0.1] bg-[#FAFAFC]/96 backdrop-blur-2xl shadow-[0_18px_48px_rgba(0,0,0,0.16)] animate-in fade-in slide-in-from-left-4 duration-150 sidebar-container'
+              : 'bg-transparent flex flex-col h-full shrink-0 relative z-20 text-[13px] border-r border-[var(--color-border)] sidebar-container'
+          }
         >
-          {/* 侧边栏顶部拖拽区域：左侧 72px 专供 macOS 原生红绿灯按钮，右端放置「收起侧边栏」按钮与右侧检查器对称 */}
-          <div className="h-10 w-full shrink-0 flex items-center pr-3.5">
-            <div
-              className="w-[72px] h-full shrink-0"
-              style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
-            />
-            <div
-              data-tauri-drag-region
-              className="flex-1 h-full"
-              style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}
-              onPointerDown={(e) => { if (e.target === e.currentTarget) getCurrentWindow().startDragging(); }}
-              onDoubleClick={(e) => { if (e.target === e.currentTarget) getCurrentWindow().toggleMaximize(); }}
-            />
-            <div style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties} className="flex items-center">
-              <Tooltip content="收起侧边栏 (⌘\)" side="bottom">
+          {/* Notion 风格可拖拽调整宽度 + 点击切换显示/锁定打开的右边缘分割线 */}
+          <SidebarResizeHandle
+            side="left"
+            isPinned={isLeftSidebarOpen}
+            shortcut="⌘\"
+            width={effectiveLeftWidth}
+            minWidth={256}
+            maxWidth={leftDynamicMax}
+            onResizeStart={() => setIsResizingSidebar(true)}
+            onResize={(nextW) => setLeftSidebarWidth(nextW)}
+            onResizeEnd={(finalW) => {
+              setIsResizingSidebar(false);
+              localStorage.setItem('skillhub_left_sidebar_width', String(finalW));
+            }}
+            onClickToggle={() => setIsLeftSidebarOpen(prev => !prev)}
+          />
+
+          {/* 顶部栏：固定态保留 macOS 红绿灯占位与拖拽区；临时滑出态位于顶栏下方，展示紧凑锁定打开按钮 */}
+          {isLeftPeeking ? (
+            <div className="h-8 w-full shrink-0 flex items-center justify-end px-2.5 pt-1">
+              <Tooltip content="锁定打开侧边栏 (⌘\)" side="bottom">
                 <button
                   type="button"
-                  onClick={() => setIsLeftSidebarOpen(false)}
+                  onClick={() => setIsLeftSidebarOpen(true)}
                   className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.06] transition-colors cursor-pointer"
                 >
-                  <PanelLeftClose className="w-4 h-4" />
+                  <PanelLeftOpen className="w-4 h-4" />
                 </button>
               </Tooltip>
             </div>
-          </div>
+          ) : (
+            <div className="h-10 w-full shrink-0 flex items-center pr-3.5">
+              <div
+                className="w-[72px] h-full shrink-0"
+                style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+              />
+              <div
+                data-tauri-drag-region
+                className="flex-1 h-full"
+                style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}
+                onPointerDown={(e) => { if (e.target === e.currentTarget) getCurrentWindow().startDragging(); }}
+                onDoubleClick={(e) => { if (e.target === e.currentTarget) getCurrentWindow().toggleMaximize(); }}
+              />
+              <div style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties} className="flex items-center">
+                <Tooltip content="收起侧边栏 (⌘\)" side="bottom">
+                  <button
+                    type="button"
+                    onClick={() => setIsLeftSidebarOpen(false)}
+                    className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.06] transition-colors cursor-pointer"
+                  >
+                    <PanelLeftClose className="w-4 h-4" />
+                  </button>
+                </Tooltip>
+              </div>
+            </div>
+          )}
 
           {/* 模块 Tab 导航与全局搜索 */}
-          <div className="px-3 pb-3 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1">
+          <div className="px-3 pb-3 flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1 min-w-0">
               {([
                 { id: 'skills' as AppModule, label: '技能', icon: FileCode },
                 { id: 'prompts' as AppModule, label: '提示词', icon: MessageSquareQuote },
@@ -3082,17 +3466,17 @@ function App() {
                   onAuxClick={(e) => {
                     if (e.button === 1) handleSwitchModule(tab.id, e);
                   }}
-                  className={`flex items-center justify-center transition-colors duration-300 outline-none select-none rounded-md h-[32px] ${activeModule === tab.id
+                  className={`flex items-center justify-center transition-colors duration-300 outline-none select-none rounded-md h-[32px] shrink-0 ${activeModule === tab.id
                     ? 'bg-black/[0.05] text-[var(--foreground)] font-medium px-2.5'
-                    : 'text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.04] px-2.5'
+                    : 'text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.04] px-2'
                     }`}
                 >
                   <tab.icon className="w-4 h-4 shrink-0" />
                   <div
-                    className="grid transition-all duration-300 ease-in-out ml-1"
+                    className={`grid transition-all duration-300 ease-in-out ${activeModule === tab.id ? 'ml-1' : 'ml-0'}`}
                     style={{ gridTemplateColumns: activeModule === tab.id ? '1fr' : '0fr' }}
                   >
-                    <span className={`overflow-hidden text-[14px] truncate leading-none transition-all duration-300 ${activeModule === tab.id ? 'opacity-100 pl-1' : 'opacity-0 pl-0'}`}>
+                    <span className={`overflow-hidden text-[13.5px] truncate leading-none transition-all duration-300 ${activeModule === tab.id ? 'opacity-100 pl-0.5' : 'opacity-0 pl-0'}`}>
                       {tab.label}
                     </span>
                   </div>
@@ -3175,7 +3559,7 @@ function App() {
                           setSkillTagManagerEditTarget(null);
                           setIsSkillTagManagerOpen(true);
                         }}
-                        className="p-0.5 rounded text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors"
+                        className="p-0.5 -mr-1 rounded text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer"
                       >
                         <SlidersHorizontal className="w-3.5 h-3.5" />
                       </button>
@@ -3198,11 +3582,10 @@ function App() {
                                 e.stopPropagation();
                                 showContextMenu(e, { type: 'sidebar-tag', data: tagStat });
                               }}
-                              className={`w-full flex items-center justify-between px-2 py-1 rounded-md transition-colors outline-none select-none ${
-                                isSidebarMatch && selectedTag === tagStat.name && activeView === "all"
-                                  ? "bg-black/5 text-[var(--foreground)] font-semibold"
-                                  : "text-[var(--color-muted)] hover:bg-black/5 hover:text-[var(--foreground)] font-medium"
-                              }`}
+                              className={`w-full flex items-center justify-between px-2 py-1 rounded-md transition-colors outline-none select-none ${isSidebarMatch && selectedTag === tagStat.name && activeView === "all"
+                                ? "bg-black/5 text-[var(--foreground)] font-semibold"
+                                : "text-[var(--color-muted)] hover:bg-black/5 hover:text-[var(--foreground)] font-medium"
+                                }`}
                             >
                               <span className="flex items-center gap-1.5 truncate min-w-0">
                                 {tagStat.isStarred ? (
@@ -3212,7 +3595,7 @@ function App() {
                                 )}
                                 <span className="truncate">{tagStat.name}</span>
                               </span>
-                              <span className="text-[11px] text-[var(--color-muted)] shrink-0 ml-1">{tagStat.count}</span>
+                              <span className="text-[11px] text-[var(--color-muted)] tabular-nums text-right shrink-0 ml-1">{tagStat.count}</span>
                             </button>
                           ))}
                           {skillTagStats.length > 10 && (
@@ -3308,14 +3691,14 @@ function App() {
                     rawCat === 'leaderboards'
                       ? 'leaderboards'
                       : rawCat === 'repos'
-                      ? 'repos'
-                      : rawCat === 'directory'
-                      ? 'directory'
-                      : rawCat === 'installed'
-                      ? 'installed'
-                      : rawCat === 'prompts' || rawCat === 'all-prompts'
-                      ? 'prompts'
-                      : 'discover';
+                        ? 'repos'
+                        : rawCat === 'directory'
+                          ? 'directory'
+                          : rawCat === 'installed'
+                            ? 'installed'
+                            : rawCat === 'prompts' || rawCat === 'all-prompts'
+                              ? 'prompts'
+                              : 'discover';
 
                   const navItems: Array<{
                     id: ResourceNavSection;
@@ -3323,17 +3706,17 @@ function App() {
                     icon: typeof Sparkles;
                     badge?: number;
                   }> = [
-                    { id: 'discover', label: '发现', icon: Sparkles },
-                    { id: 'leaderboards', label: '榜单合集', icon: Trophy },
-                    {
-                      id: 'repos',
-                      label: '订阅仓库',
-                      icon: FolderGit2,
-                      badge: resourceHub.enabledRepoCount > 0 ? resourceHub.enabledRepoCount : undefined,
-                    },
-                    { id: 'directory', label: '全网目录', icon: Globe },
-                    { id: 'prompts', label: '提示词精选', icon: MessageSquareQuote },
-                  ];
+                      { id: 'discover', label: '发现', icon: Sparkles },
+                      { id: 'leaderboards', label: '榜单合集', icon: Trophy },
+                      {
+                        id: 'repos',
+                        label: '订阅仓库',
+                        icon: FolderGit2,
+                        badge: resourceHub.enabledRepoCount > 0 ? resourceHub.enabledRepoCount : undefined,
+                      },
+                      { id: 'directory', label: '全网目录', icon: Globe },
+                      { id: 'prompts', label: '提示词精选', icon: MessageSquareQuote },
+                    ];
 
                   return (
                     <>
@@ -3361,11 +3744,10 @@ function App() {
                                   'Store'
                                 )
                               }
-                              className={`w-full flex items-center justify-between px-2 py-1.5 rounded-md transition-colors outline-none select-none text-[13px] cursor-pointer ${
-                                isActive
-                                  ? 'bg-black/[0.06] text-[var(--foreground)] font-semibold'
-                                  : 'text-[var(--color-muted)] hover:bg-black/[0.04] hover:text-[var(--foreground)] font-medium'
-                              }`}
+                              className={`w-full flex items-center justify-between px-2 py-1.5 rounded-md transition-colors outline-none select-none text-[13px] cursor-pointer ${isActive
+                                ? 'bg-black/[0.06] text-[var(--foreground)] font-semibold'
+                                : 'text-[var(--color-muted)] hover:bg-black/[0.04] hover:text-[var(--foreground)] font-medium'
+                                }`}
                             >
                               <span className="flex items-center space-x-2 min-w-0">
                                 <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-[var(--color-primary)]' : ''}`} />
@@ -3400,11 +3782,10 @@ function App() {
                               'Store'
                             )
                           }
-                          className={`w-full flex items-center justify-between px-2 py-1.5 rounded-md transition-colors outline-none select-none text-[13px] cursor-pointer ${
-                            activeResSection === 'installed'
-                              ? 'bg-black/[0.06] text-[var(--foreground)] font-semibold'
-                              : 'text-[var(--color-muted)] hover:bg-black/[0.04] hover:text-[var(--foreground)] font-medium'
-                          }`}
+                          className={`w-full flex items-center justify-between px-2 py-1.5 rounded-md transition-colors outline-none select-none text-[13px] cursor-pointer ${activeResSection === 'installed'
+                            ? 'bg-black/[0.06] text-[var(--foreground)] font-semibold'
+                            : 'text-[var(--color-muted)] hover:bg-black/[0.04] hover:text-[var(--foreground)] font-medium'
+                            }`}
                         >
                           <span className="flex items-center space-x-2 min-w-0">
                             <PackageCheck
@@ -3432,7 +3813,7 @@ function App() {
                 setCommunityDefaultTab("qq");
                 setIsCommunityOpen(true);
               }}
-              className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[var(--foreground)] hover:bg-black/5 dark:hover:bg-white/5 transition-colors outline-none select-none active:scale-[0.98] group"
+              className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[var(--foreground)] hover:bg-black/5 dark:hover:bg-white/5 transition-colors outline-none select-none active:scale-[0.98] group min-w-0"
             >
               <div className="w-5 h-5 rounded-md bg-blue-500/[0.08] dark:bg-blue-400/[0.14] text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0 group-hover:bg-blue-500/[0.14] transition-all">
                 <Users className="w-3.5 h-3.5" strokeWidth={2} />
@@ -3443,7 +3824,10 @@ function App() {
             <div className="flex items-center gap-0.5 shrink-0">
               <Tooltip content="设置">
                 <button
-                  onClick={() => setIsSettingsOpen(true)}
+                  onClick={() => {
+                    setSettingsDefaultTab("general");
+                    setIsSettingsOpen(true);
+                  }}
                   className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors outline-none select-none active:scale-[0.98]"
                   aria-label="设置"
                 >
@@ -3500,42 +3884,93 @@ function App() {
               ) : (
                 <div className="flex-1 flex flex-col h-full min-w-0 bg-[var(--color-background)] relative">
                   {directories.length > 0 && (
-                    <div className="pt-5 pb-3 px-6 bg-white flex items-center justify-between shrink-0 relative z-0">
-                      <div className="flex items-center space-x-3">
+                    <div className="pt-5 pb-3 px-6 bg-white flex items-center justify-between gap-3 shrink-0 relative z-0">
+                      <div className="flex items-center space-x-3 min-w-0">
 
-                        <h1 className="text-[15px] font-medium tracking-tight text-[var(--foreground)] flex items-center">
+                        <h1 className="text-[15px] font-medium tracking-tight text-[var(--foreground)] flex items-center min-w-0 truncate">
                           {getHeaderTitle()}
                         </h1>
                       </div>
-                      <div className="flex items-center gap-2">
-                        {!selectedRepoId && !isFlatView && (
-                          <div className="h-7 box-border flex items-center bg-black/[0.05] border border-black/[0.06] rounded-lg p-[2px]">
-                            <Tooltip content="分组视图" side="bottom">
-                              <button
-                                type="button"
-                                onClick={() => setViewMode('categorized')}
-                                className={`h-full px-2 flex items-center justify-center rounded-[6px] transition-all cursor-pointer ${viewMode === 'categorized'
-                                  ? 'bg-white shadow-xs text-[var(--foreground)]'
-                                  : 'text-[var(--color-muted)] hover:text-[var(--foreground)]'
-                                  }`}
-                              >
-                                <Rows3 className="w-3.5 h-3.5" />
-                              </button>
-                            </Tooltip>
-                            <Tooltip content="平铺视图" side="bottom">
-                              <button
-                                type="button"
-                                onClick={() => setViewMode('grid')}
-                                className={`h-full px-2 flex items-center justify-center rounded-[6px] transition-all cursor-pointer ${viewMode === 'grid'
-                                  ? 'bg-white shadow-xs text-[var(--foreground)]'
-                                  : 'text-[var(--color-muted)] hover:text-[var(--foreground)]'
-                                  }`}
-                              >
-                                <Grip className="w-3.5 h-3.5" />
-                              </button>
-                            </Tooltip>
-                          </div>
-                        )}
+                      <div className="flex items-center gap-2 shrink-0">
+                        <div className="h-7 box-border flex items-center bg-black/[0.05] border border-black/[0.06] rounded-lg p-[2px]">
+                          {!selectedRepoId && !isFlatView ? (
+                            <>
+                              <Tooltip content="分组视图" side="bottom">
+                                <button
+                                  type="button"
+                                  aria-label="分组视图"
+                                  aria-pressed={viewMode === 'categorized'}
+                                  onClick={() => setViewMode('categorized')}
+                                  className={`h-full px-2 flex items-center justify-center rounded-[6px] transition-all cursor-pointer ${viewMode === 'categorized'
+                                    ? 'bg-white shadow-xs text-[var(--foreground)]'
+                                    : 'text-[var(--color-muted)] hover:text-[var(--foreground)]'
+                                    }`}
+                                >
+                                  <Rows3 className="w-3.5 h-3.5" />
+                                </button>
+                              </Tooltip>
+                              <Tooltip content="平铺视图" side="bottom">
+                                <button
+                                  type="button"
+                                  aria-label="平铺视图"
+                                  aria-pressed={viewMode === 'grid'}
+                                  onClick={() => setViewMode('grid')}
+                                  className={`h-full px-2 flex items-center justify-center rounded-[6px] transition-all cursor-pointer ${viewMode === 'grid'
+                                    ? 'bg-white shadow-xs text-[var(--foreground)]'
+                                    : 'text-[var(--color-muted)] hover:text-[var(--foreground)]'
+                                    }`}
+                                >
+                                  <Grip className="w-3.5 h-3.5" />
+                                </button>
+                              </Tooltip>
+                              <Tooltip content="列表视图" side="bottom">
+                                <button
+                                  type="button"
+                                  aria-label="列表视图"
+                                  aria-pressed={viewMode === 'list'}
+                                  onClick={() => setViewMode('list')}
+                                  className={`h-full px-2 flex items-center justify-center rounded-[6px] transition-all cursor-pointer ${viewMode === 'list'
+                                    ? 'bg-white shadow-xs text-[var(--foreground)]'
+                                    : 'text-[var(--color-muted)] hover:text-[var(--foreground)]'
+                                    }`}
+                                >
+                                  <List className="w-3.5 h-3.5" />
+                                </button>
+                              </Tooltip>
+                            </>
+                          ) : (
+                            <>
+                              <Tooltip content="网格视图" side="bottom">
+                                <button
+                                  type="button"
+                                  aria-label="网格视图"
+                                  aria-pressed={viewMode !== 'list'}
+                                  onClick={() => setViewMode(lastNonListViewModeRef.current)}
+                                  className={`h-full px-2 flex items-center justify-center rounded-[6px] transition-all cursor-pointer ${viewMode !== 'list'
+                                    ? 'bg-white shadow-xs text-[var(--foreground)]'
+                                    : 'text-[var(--color-muted)] hover:text-[var(--foreground)]'
+                                    }`}
+                                >
+                                  <Grip className="w-3.5 h-3.5" />
+                                </button>
+                              </Tooltip>
+                              <Tooltip content="列表视图" side="bottom">
+                                <button
+                                  type="button"
+                                  aria-label="列表视图"
+                                  aria-pressed={viewMode === 'list'}
+                                  onClick={() => setViewMode('list')}
+                                  className={`h-full px-2 flex items-center justify-center rounded-[6px] transition-all cursor-pointer ${viewMode === 'list'
+                                    ? 'bg-white shadow-xs text-[var(--foreground)]'
+                                    : 'text-[var(--color-muted)] hover:text-[var(--foreground)]'
+                                    }`}
+                                >
+                                  <List className="w-3.5 h-3.5" />
+                                </button>
+                              </Tooltip>
+                            </>
+                          )}
+                        </div>
                         <button
                           onClick={() => handleSyncAll(true, directories.filter(d => d.id === selectedWorkspaceId))}
                           disabled={isSyncingAll}
@@ -3855,6 +4290,75 @@ function App() {
                               onInspectClone={setInspectingCloneRepo}
                               extraMatchedSubSkills={(selectedTag !== "all" || activeView === "starred") ? matchedExtraSubSkills : undefined}
                             />
+                          ) : viewMode === 'list' ? (
+                            <SkillListView
+                              repos={filteredGroupedRepos}
+                              cloningRepos={cloningRepos}
+                              selectedRepoIds={selectedRepoIds}
+                              selectedSkillIds={selectedSkillIds}
+                              onSelectRepo={handleSelectRepo}
+                              onSelectSkill={(skill, _repo, e) => {
+                                handleSelectSkill(skill, e);
+                              }}
+                              onDoubleClickRepo={(repoId, e) => {
+                                const targetRepo = filteredGroupedRepos.find(r => r.id === repoId);
+                                if (targetRepo && targetRepo.repo_type !== 'collection' && targetRepo.skills.length === 1) {
+                                  const s = targetRepo.skills[0];
+                                  if (targetRepo.source_type === 'online') {
+                                    import('@tauri-apps/plugin-opener').then(m => m.openUrl(s.online_url || s.local_path).catch(console.error));
+                                  } else if (e.metaKey || e.ctrlKey) {
+                                    openTab('skill-detail', s.name, { ...currentTab?.context, skillId: s.id }, 'FileText');
+                                  } else {
+                                    navigateTo('skill-detail', s.name, { ...currentTab?.context, skillId: s.id }, 'FileText');
+                                  }
+                                  return;
+                                }
+                                if (targetRepo && (e.metaKey || e.ctrlKey)) {
+                                  handleSidebarNav('skill-repo', targetRepo.name || '仓库', { repoId: targetRepo.id }, 'Folder', e);
+                                  return;
+                                }
+                                setSelectedRepoId(repoId);
+                                setInspectorSelectedType('repo');
+                                setSelectedRepoIds(new Set([repoId]));
+                                setSelectedSkillIds(new Set());
+                              }}
+                              onDoubleClickSkill={(skill, _repo) => {
+                                navigateTo('skill-detail', skill.name, { ...currentTab?.context, skillId: skill.id }, 'FileText');
+                              }}
+                              onAuxClickRepo={(repo, e) => {
+                                if (e.button === 1) {
+                                  e.stopPropagation();
+                                  if (repo.repo_type !== 'collection' && repo.skills.length === 1) {
+                                    const s = repo.skills[0];
+                                    if (repo.source_type === 'online') {
+                                      import('@tauri-apps/plugin-opener').then(m => m.openUrl(s.online_url || s.local_path).catch(console.error));
+                                    } else {
+                                      openTab('skill-detail', s.name, { ...currentTab?.context, skillId: s.id }, 'FileText');
+                                    }
+                                    return;
+                                  }
+                                  handleSidebarNav('skill-repo', repo.name || '仓库', { repoId: repo.id }, 'Folder', e);
+                                }
+                              }}
+                              onContextMenuRepo={(e, repo) => {
+                                if (!selectedRepoIds.has(repo.id)) handleSelectRepo(repo, e);
+                                showContextMenu(e, { type: 'repo', data: repo });
+                              }}
+                              onContextMenuSkill={(e, skill) => {
+                                if (!selectedSkillIds.has(skill.id)) handleSelectSkill(skill, e);
+                                showContextMenu(e, { type: 'skill', data: skill });
+                              }}
+                              onFavoriteToggle={(_e, skill) => handleToggleFavorite(skill.id)}
+                              onRepoFavoriteToggle={(_e, repo) => handleToggleRepoFavorite(repo)}
+                              onUpdateRepo={(e, r) => handleUpdateRepos(e, [r])}
+                              onGeneratePrompt={handleGeneratePrompt}
+                              repoFavoriteVersion={repoFavoriteVersion}
+                              handleCancelClone={handleCancelClone}
+                              syncRecords={syncRecords}
+                              agents={agents}
+                              onInspectClone={setInspectingCloneRepo}
+                              extraMatchedSubSkills={(selectedTag !== "all" || activeView === "starred") ? matchedExtraSubSkills : undefined}
+                            />
                           ) : (
                             <>
                               <div className="flex-1 grid gap-3 content-start px-6 pt-3 pb-20" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))' }}>
@@ -3944,42 +4448,62 @@ function App() {
                               </div>
                             </>
                           )
-                        ) : (
-                          <>
+                        ) : (() => {
+                          const currentRepo = !isFlatView ? filteredGroupedRepos.find(r => r.id === selectedRepoId) : undefined;
+                          const skillsToRender = isFlatView
+                            ? filteredGroupedRepos.flatMap(r => r.skills)
+                            : currentRepo?.skills || [];
+                          const skillRows = skillsToRender.map((skill) => {
+                            const ownerRepo = currentRepo || filteredGroupedRepos.find(r => r.skills.some(s => s.id === skill.id));
+                            const isSub = ownerRepo ? (ownerRepo.repo_type === 'collection' || ownerRepo.skills.length > 1) : false;
+                            return {
+                              skill,
+                              isSubSkill: isSub,
+                              parentRepoName: isSub && ownerRepo ? ownerRepo.name : undefined,
+                            };
+                          });
+
+                          return viewMode === 'list' ? (
+                            <SkillFlatListView
+                              items={skillRows}
+                              selectedSkillIds={selectedSkillIds}
+                              isSkillInspectorActive={inspectorSelectedType === 'skill'}
+                              syncRecords={syncRecords}
+                              agents={agents}
+                              onSelectSkill={handleSelectSkill}
+                              onDoubleClickSkill={(skill) => {
+                                navigateTo('skill-detail', skill.name, { ...currentTab?.context, skillId: skill.id }, 'FileText');
+                              }}
+                              onContextMenuSkill={(e, skill) => {
+                                if (!selectedSkillIds.has(skill.id)) handleSelectSkill(skill, e);
+                                showContextMenu(e, { type: 'skill', data: skill });
+                              }}
+                              onFavoriteToggle={(_, s) => handleToggleFavorite(s.id)}
+                              onGeneratePrompt={handleGeneratePrompt}
+                            />
+                          ) : (
                             <div className="flex-1 grid gap-3 content-start px-6 pt-3 pb-20" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))' }}>
-                              {(() => {
-                                const currentRepo = !isFlatView ? filteredGroupedRepos.find(r => r.id === selectedRepoId) : undefined;
-                                const skillsToRender = isFlatView
-                                  ? filteredGroupedRepos.flatMap(r => r.skills)
-                                  : currentRepo?.skills || [];
-
-                                return skillsToRender.map((skill) => {
-                                  const ownerRepo = currentRepo || filteredGroupedRepos.find(r => r.skills.some(s => s.id === skill.id));
-                                  const isSub = ownerRepo ? (ownerRepo.repo_type === 'collection' || ownerRepo.skills.length > 1) : false;
-
-                                  return (
-                                    <SkillCard
-                                      key={skill.id}
-                                      skill={skill}
-                                      isSubSkill={isSub}
-                                      parentRepoName={isSub && ownerRepo ? ownerRepo.name : undefined}
-                                      syncRecords={syncRecords}
-                                      agents={agents}
-                                      isSelected={inspectorSelectedType === 'skill' && selectedSkillIds.has(skill.id)}
-                                      onClick={(e) => handleSelectSkill(skill, e)}
-                                      onDoubleClick={() => { navigateTo('skill-detail', skill.name, { ...currentTab?.context, skillId: skill.id }, 'FileText'); }}
-                                      onContextMenu={(e) => {
-                                        if (!selectedSkillIds.has(skill.id)) handleSelectSkill(skill, e);
-                                        showContextMenu(e, { type: 'skill', data: skill });
-                                      }}
-                                      onFavoriteToggle={(_, s) => handleToggleFavorite(s.id)}
-                                    />
-                                  );
-                                });
-                              })()}
+                              {skillRows.map(({ skill, isSubSkill, parentRepoName }) => (
+                                <SkillCard
+                                  key={skill.id}
+                                  skill={skill}
+                                  isSubSkill={isSubSkill}
+                                  parentRepoName={parentRepoName}
+                                  syncRecords={syncRecords}
+                                  agents={agents}
+                                  isSelected={inspectorSelectedType === 'skill' && selectedSkillIds.has(skill.id)}
+                                  onClick={(e) => handleSelectSkill(skill, e)}
+                                  onDoubleClick={() => { navigateTo('skill-detail', skill.name, { ...currentTab?.context, skillId: skill.id }, 'FileText'); }}
+                                  onContextMenu={(e) => {
+                                    if (!selectedSkillIds.has(skill.id)) handleSelectSkill(skill, e);
+                                    showContextMenu(e, { type: 'skill', data: skill });
+                                  }}
+                                  onFavoriteToggle={(_, s) => handleToggleFavorite(s.id)}
+                                />
+                              ))}
                             </div>
-                          </>
-                        )}
+                          );
+                        })()}
 
                       </SelectionArea>
                     </div>
@@ -4151,6 +4675,7 @@ function App() {
                       }}
                       onToggleInspector={() => setIsInspectorOpen(!isInspectorOpen)}
                       onOpenInspector={() => setIsInspectorOpen(true)}
+                      isInspectorPeek={isRightPeeking}
                       onOpenPromptDetail={(title, promptId, isEditing, newTab) => {
                         if (newTab) {
                           openTab('prompt-detail', title, { promptId, isEditing }, 'FileText');
@@ -4260,14 +4785,14 @@ function App() {
                       rawCat === 'leaderboards'
                         ? 'leaderboards'
                         : rawCat === 'repos'
-                        ? 'repos'
-                        : rawCat === 'directory'
-                        ? 'directory'
-                        : rawCat === 'installed'
-                        ? 'installed'
-                        : rawCat === 'prompts' || rawCat === 'all-prompts'
-                        ? 'prompts'
-                        : 'discover';
+                          ? 'repos'
+                          : rawCat === 'directory'
+                            ? 'directory'
+                            : rawCat === 'installed'
+                              ? 'installed'
+                              : rawCat === 'prompts' || rawCat === 'all-prompts'
+                                ? 'prompts'
+                                : 'discover';
 
                     const sectionTitleMap: Record<ResourceNavSection, string> = {
                       discover: '发现',
@@ -4382,7 +4907,10 @@ function App() {
                         }}
                         onQuickInstallRemotePrompt={item => handleInstallRemotePrompt(item)}
                         onViewInstalledPrompt={handleViewInstalledPrompt}
-                        onOpenSettings={() => setIsSettingsOpen(true)}
+                        onOpenSettings={() => {
+                          setSettingsDefaultTab("store");
+                          setIsSettingsOpen(true);
+                        }}
                       />
                     );
                   })()
@@ -4392,46 +4920,85 @@ function App() {
           </div>
         </div>
 
-        {/* Global Inspector Panel Area (Currently just for skills) */}
-        {currentTabModule === 'skills' && (() => {
-          const isDetailView = currentTab?.type === 'skill-detail' && currentTab.context.skillId;
-          // 核心修复：优先从全局 skills 或 groupedRepos 中查找当前详情技能，绝不能从被筛选器过滤的 filteredGroupedRepos 查找！
-          const detailSkill = isDetailView
-            ? (skills.find(s => s.id === currentTab.context.skillId) || groupedRepos.flatMap(r => r.skills).find(s => s.id === currentTab.context.skillId) || null)
-            : null;
-
-          return (
-            <InspectorPanel
-              selectedItemType={isDetailView ? 'skill' : inspectorSelectedType}
-              selectedRepos={isDetailView ? [] : filteredGroupedRepos.filter(r => selectedRepoIds.has(r.id))}
-              selectedSkills={isDetailView ? (detailSkill ? [detailSkill] : []) : baseScopedRepos.flatMap(r => r.skills).filter(s => selectedSkillIds.has(s.id))}
-              agents={agents}
-              syncRecords={syncRecords}
-              currentLibrary={selectedWorkspaceDir || null}
-              allRepos={groupedRepos}
-              onOpenDrawer={(skill) => { navigateTo('skill-detail', skill.name, { ...currentTab?.context, skillId: skill.id }, 'FileText'); }}
-              onSelectRepo={(repoId) => setSelectedRepoId(repoId)}
-              onRefreshData={fetchData}
-              onUpdateRepos={handleUpdateRepos}
-              onDeleteRepos={(e, r) => handleDeleteRepos(e as any, r)}
-              isOpen={isInspectorOpen}
-              onToggle={() => setIsInspectorOpen(!isInspectorOpen)}
-              onGeneratePrompt={handleGeneratePrompt}
-              onViewInStore={handleViewInStore}
-              onSelectTagFilter={(tag) => setSelectedTag(tag)}
-              onOpenTagManager={() => {
-                setSkillTagManagerEditTarget(null);
-                setIsSkillTagManagerOpen(true);
+        {/* 全局右侧检查器统一外壳（同时承接技能检查器与提示词检查器 Portal，支持缩放与隐藏悬停滑出） */}
+        <div
+          style={isRightVisible ? { width: effectiveRightWidth } : undefined}
+          className={
+            !isRightVisible
+              ? 'hidden'
+              : isRightPeeking
+                ? 'fixed right-0 top-[44px] bottom-3 z-[60] flex flex-col rounded-l-xl border border-r-0 border-black/[0.1] bg-[#FAFAFC]/96 backdrop-blur-2xl shadow-[0_18px_48px_rgba(0,0,0,0.16)] animate-in fade-in slide-in-from-right-4 duration-150 right-sidebar-shell'
+                : 'relative z-20 h-full shrink-0 border-l border-[var(--color-border)] bg-transparent flex flex-col right-sidebar-shell'
+          }
+        >
+          {isRightVisible && (
+            <SidebarResizeHandle
+              side="right"
+              isPinned={isInspectorOpen}
+              shortcut="⌘/"
+              width={effectiveRightWidth}
+              minWidth={256}
+              maxWidth={rightDynamicMax}
+              onResizeStart={() => setIsResizingSidebar(true)}
+              onResize={(nextW) => setRightSidebarWidth(nextW)}
+              onResizeEnd={(finalW) => {
+                setIsResizingSidebar(false);
+                localStorage.setItem('skillhub_right_sidebar_width', String(finalW));
               }}
-              openTagPopoverSignal={openTagPopoverSignal}
-              onToggleRepoFavorite={handleToggleRepoFavorite}
-              onToggleSkillFavorite={handleToggleFavorite}
-              repoFavoriteVersion={repoFavoriteVersion}
-              isDetailView={Boolean(isDetailView)}
+              onClickToggle={() => setIsInspectorOpen(prev => !prev)}
             />
-          );
-        })()}
-        <div id="global-inspector-slot" className="shrink-0 h-full bg-transparent" style={{ display: isInspectorOpen ? 'block' : 'none' }}></div>
+          )}
+
+          {currentTabModule === 'skills' && (() => {
+            const isDetailView = currentTab?.type === 'skill-detail' && currentTab.context.skillId;
+            // 核心修复：优先从全局 skills 或 groupedRepos 中查找当前详情技能，绝不能从被筛选器过滤的 filteredGroupedRepos 查找！
+            const detailSkill = isDetailView
+              ? (skills.find(s => s.id === currentTab.context.skillId) || groupedRepos.flatMap(r => r.skills).find(s => s.id === currentTab.context.skillId) || null)
+              : null;
+
+            return (
+              <InspectorPanel
+                selectedItemType={isDetailView ? 'skill' : inspectorSelectedType}
+                selectedRepos={isDetailView ? [] : filteredGroupedRepos.filter(r => selectedRepoIds.has(r.id))}
+                selectedSkills={isDetailView ? (detailSkill ? [detailSkill] : []) : baseScopedRepos.flatMap(r => r.skills).filter(s => selectedSkillIds.has(s.id))}
+                agents={agents}
+                syncRecords={syncRecords}
+                currentLibrary={selectedWorkspaceDir || null}
+                allRepos={groupedRepos}
+                onOpenDrawer={(skill) => { navigateTo('skill-detail', skill.name, { ...currentTab?.context, skillId: skill.id }, 'FileText'); }}
+                onSelectRepo={(repoId) => setSelectedRepoId(repoId)}
+                onRefreshData={fetchData}
+                onUpdateRepos={handleUpdateRepos}
+                onDeleteRepos={(e, r) => handleDeleteRepos(e as any, r)}
+                isOpen={isRightVisible}
+                isPeek={isRightPeeking}
+                onToggle={() => setIsInspectorOpen(!isInspectorOpen)}
+                onGeneratePrompt={handleGeneratePrompt}
+                onViewInStore={handleViewInStore}
+                onSelectTagFilter={(tag) => setSelectedTag(tag)}
+                onOpenTagManager={() => {
+                  setSkillTagManagerEditTarget(null);
+                  setIsSkillTagManagerOpen(true);
+                }}
+                onOpenAgentSettings={() => {
+                  setSettingsDefaultTab("agent");
+                  setIsSettingsOpen(true);
+                }}
+                openTagPopoverSignal={openTagPopoverSignal}
+                onToggleRepoFavorite={handleToggleRepoFavorite}
+                onToggleSkillFavorite={handleToggleFavorite}
+                repoFavoriteVersion={repoFavoriteVersion}
+                isDetailView={Boolean(isDetailView)}
+              />
+            );
+          })()}
+
+          <div
+            id="global-inspector-slot"
+            className="w-full h-full bg-transparent flex flex-col min-h-0"
+            style={{ display: currentTabModule === 'prompts' && isRightVisible ? 'flex' : 'none' }}
+          />
+        </div>
       </div>
 
       <ContextMenu
@@ -4500,7 +5067,7 @@ function App() {
       <GlobalSettingsModal
         isOpen={isSettingsOpen}
         onClose={() => { setIsSettingsOpen(false); fetchData(); }}
-        defaultTab="general"
+        defaultTab={settingsDefaultTab}
       />
 
       <SearchModal
@@ -4518,7 +5085,7 @@ function App() {
           if (repo && repo.source_dir_id !== selectedWorkspaceId) {
             setSelectedWorkspaceId(targetWsId);
             invoke("refresh_app_menu", { selectedId: targetWsId }).catch(console.error);
-            emit("skillhub:workspace-changed", { id: targetWsId }).catch(() => {});
+            emit("skillhub:workspace-changed", { id: targetWsId }).catch(() => { });
           }
           setActiveModule('skills');
           if (repo && !isCollectionRepo(repo) && repo.skills.length === 1) {
@@ -4536,7 +5103,7 @@ function App() {
           if (repo && repo.source_dir_id !== selectedWorkspaceId) {
             setSelectedWorkspaceId(targetWsId);
             invoke("refresh_app_menu", { selectedId: targetWsId }).catch(console.error);
-            emit("skillhub:workspace-changed", { id: targetWsId }).catch(() => {});
+            emit("skillhub:workspace-changed", { id: targetWsId }).catch(() => { });
           }
           setActiveModule('skills');
           navigateTo('skill-detail', skill.name, {
@@ -4622,8 +5189,8 @@ function App() {
         targetTitle={
           pendingRemoteInstall
             ? pendingRemoteInstall.batchLabel ||
-              pendingRemoteInstall.targets[0]?.displayName ||
-              pendingRemoteInstall.targets[0]?.skillName
+            pendingRemoteInstall.targets[0]?.displayName ||
+            pendingRemoteInstall.targets[0]?.skillName
             : undefined
         }
         targetSubtitle={
@@ -4631,8 +5198,8 @@ function App() {
             ? pendingRemoteInstall.batchLabel
               ? `将「${pendingRemoteInstall.batchLabel}」中的 ${pendingRemoteInstall.targets.length} 个未装技能批量安装至以下目标技能库`
               : pendingRemoteInstall.targets[0]
-              ? `将「${pendingRemoteInstall.targets[0].displayName}」(${pendingRemoteInstall.targets[0].owner}/${pendingRemoteInstall.targets[0].repo}) 安装至以下目标技能库`
-              : undefined
+                ? `将「${pendingRemoteInstall.targets[0].displayName}」(${pendingRemoteInstall.targets[0].owner}/${pendingRemoteInstall.targets[0].repo}) 安装至以下目标技能库`
+                : undefined
             : undefined
         }
         directories={directories}

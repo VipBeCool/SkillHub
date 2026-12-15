@@ -82,7 +82,9 @@ export const TagSelectorPopover: React.FC<TagSelectorPopoverProps> = ({
     const margin = 12;
     const estimatedHeight = Math.min(460, viewportH - margin * 2);
 
-    let left = viewportW - 256 - popoverWidth - 10;
+    const inspectorFallbackEl = document.querySelector('.inspector-container');
+    const inspectorW = inspectorFallbackEl ? inspectorFallbackEl.getBoundingClientRect().width : 256;
+    let left = viewportW - inspectorW - popoverWidth - 10;
     let top = 120;
 
     if (anchorEl) {
@@ -387,6 +389,7 @@ export const TagSelectorPopover: React.FC<TagSelectorPopoverProps> = ({
   return createPortal(
     <div
       ref={popoverRef}
+      data-peek-keep-open="right"
       style={{
         left: coords.left,
         top: coords.top,

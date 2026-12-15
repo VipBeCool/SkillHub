@@ -22,6 +22,7 @@ import logo from "../../assets/logo.png";
 import type { Prompt, GroupedRepo, SourceDirectory } from "../../types";
 import { getRepoTags } from "../../utils/tagStore";
 import { isRepoStarred } from "../../utils/favoriteStore";
+import { getSkillFolderPath } from "../../utils/skillPath";
 
 type TabType = "skills" | "prompts";
 
@@ -70,8 +71,16 @@ export function QuickAccessPanel() {
     localStorage.getItem("skillhub_selected_workspace")
   );
 
-  // 加载数据：同步主界面当前技能库，获取仓库聚合数据与提示词
+  const isLoadingRef = useRef(false);
+  const pendingReloadRef = useRef(false);
+
+  // 加载数据：同步主界面当前技能库，获取仓库聚合数据与提示词（内置并发合并，避免短时多事件叠加重复拉取）
   const loadData = async () => {
+    if (isLoadingRef.current) {
+      pendingReloadRef.current = true;
+      return;
+    }
+    isLoadingRef.current = true;
     try {
       const [reposData, promptsData, dirsData] = await Promise.all([
         invoke<GroupedRepo[]>("get_repositories_with_skills").catch(() => []),
@@ -108,6 +117,12 @@ export function QuickAccessPanel() {
       }
     } catch (e) {
       console.error("Failed to load data in QuickAccessPanel", e);
+    } finally {
+      isLoadingRef.current = false;
+      if (pendingReloadRef.current) {
+        pendingReloadRef.current = false;
+        void loadData();
+      }
     }
   };
 
@@ -130,18 +145,6 @@ export function QuickAccessPanel() {
     };
     window.addEventListener("storage", handleStorage);
 
-    const unlistenRepoFav = listen("skillhub:repo-favorites-changed", () => {
-      setFavoriteVersion(v => v + 1);
-    });
-
-    const unlistenWorkspace = listen<{ id: string | null }>("skillhub:workspace-changed", (event) => {
-      const nextId = event.payload?.id || null;
-      lastMainWorkspaceRef.current = nextId;
-      if (nextId) {
-        setSelectedWorkspaceId(nextId);
-      }
-    });
-
     const focusSearchInput = () => {
       setTimeout(() => {
         if (inputRef.current) {
@@ -150,6 +153,42 @@ export function QuickAccessPanel() {
         }
       }, 50);
     };
+
+    // 浏览器原生窗口聚焦/可见性切换兜底刷新（兼容不同系统下窗口焦点竞争场景）
+    const handleWindowFocus = () => {
+      loadData();
+      focusSearchInput();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        loadData();
+        focusSearchInput();
+      }
+    };
+    window.addEventListener("focus", handleWindowFocus);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    const unlistenRepoFav = listen("skillhub:repo-favorites-changed", () => {
+      setFavoriteVersion(v => v + 1);
+    }).catch(() => () => {});
+
+    const unlistenRepoTags = listen("skillhub:repo-tags-changed", () => {
+      setTagMetaVersion(v => v + 1);
+    }).catch(() => () => {});
+
+    const unlistenWorkspace = listen<{ id: string | null }>("skillhub:workspace-changed", (event) => {
+      const nextId = event.payload?.id || null;
+      lastMainWorkspaceRef.current = nextId;
+      if (nextId) {
+        setSelectedWorkspaceId(nextId);
+      }
+      loadData();
+    }).catch(() => () => {});
+
+    // 监听全应用数据变更广播（提示词增删改、各种途径安装的技能、手动拷贝到目录后的自动扫描同步）
+    const unlistenDataChanged = listen<{ scope?: string; reason?: string }>("skillhub:data-changed", () => {
+      loadData();
+    }).catch(() => () => {});
 
     // 组件挂载时默认自动获取焦点，立即可开始搜索
     focusSearchInput();
@@ -160,20 +199,36 @@ export function QuickAccessPanel() {
         loadData();
         focusSearchInput();
       }
-    });
+    }).catch(() => () => {});
 
     // 监听托盘面板显示事件
     const unlistenShown = getCurrentWindow().listen("tray-panel-shown", () => {
       loadData();
       focusSearchInput();
-    });
+    }).catch(() => () => {});
+
+    // 监听主窗口恢复备份完成事件，立即同步托盘窗口状态与列表数据
+    const unlistenBackupRestored = listen("skillhub:backup-restored", () => {
+      setShowSubSkills(localStorage.getItem("skillhub_tray_show_sub_skills") === "true");
+      const nextWs = localStorage.getItem("skillhub_selected_workspace");
+      lastMainWorkspaceRef.current = nextWs;
+      if (nextWs) {
+        setSelectedWorkspaceId(nextWs);
+      }
+      loadData();
+    }).catch(() => () => {});
 
     return () => {
       window.removeEventListener("storage", handleStorage);
+      window.removeEventListener("focus", handleWindowFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       unlistenRepoFav.then(un => un());
+      unlistenRepoTags.then(un => un());
       unlistenWorkspace.then(un => un());
+      unlistenDataChanged.then(un => un());
       unlistenFocus.then(un => un());
       unlistenShown.then(un => un());
+      unlistenBackupRestored.then(un => un());
     };
   }, []);
 
@@ -194,12 +249,13 @@ export function QuickAccessPanel() {
       const title = !isCollection && primarySkill ? (primarySkill.name || repo.name) : repo.name;
 
       if (!isCollection && primarySkill) {
+        const skillPath = getSkillFolderPath(primarySkill, repo.path);
         return {
           id: `s-${primarySkill.id}`,
           type: "skill" as const,
           title,
-          description: primarySkill.description || primarySkill.local_path,
-          contentToCopy: primarySkill.local_path,
+          description: primarySkill.description || skillPath,
+          contentToCopy: skillPath,
           tags: primarySkill.tags,
           category: undefined,
           isFavorite: primarySkill.is_favorite,
@@ -249,12 +305,13 @@ export function QuickAccessPanel() {
     for (const repo of scopedRepos) {
       const isCollection = repo.repo_type === "collection" || repo.skills.length > 1;
       for (const skill of repo.skills) {
+        const skillPath = getSkillFolderPath(skill, repo.path);
         list.push({
           id: `s-${skill.id}`,
           type: "skill" as const,
           title: skill.name,
-          description: skill.description || skill.local_path,
-          contentToCopy: skill.local_path,
+          description: skill.description || skillPath,
+          contentToCopy: skillPath,
           tags: skill.tags,
           category: isCollection ? repo.name : undefined,
           isFavorite: skill.is_favorite,

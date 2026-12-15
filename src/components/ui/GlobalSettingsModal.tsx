@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { emit } from "@tauri-apps/api/event";
 import { save, open } from "@tauri-apps/plugin-dialog";
 import {
   X,
@@ -32,6 +33,14 @@ import {
   type GeneralSettings,
 } from "../../utils/appSettings";
 import { getGitHubToken, setGitHubToken } from "../../utils/githubToken";
+import {
+  getBackupIncludeTokens,
+  setBackupIncludeTokens,
+  collectBackupPreferencesJson,
+  applyRestoredBackupPreferences,
+  type BackupPreviewInfo,
+  type ImportBackupResult,
+} from "../../utils/backupPreferences";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 const isMac = typeof navigator !== "undefined" && /macintosh|mac os x/i.test(navigator.userAgent);
@@ -108,7 +117,16 @@ export function GlobalSettingsModal({
 }: GlobalSettingsModalProps) {
   const [activeTab, setActiveTab] = useState<"general" | "agent" | "backup" | "store">(defaultTab);
   const [isExporting, setIsExporting] = useState(false);
+  const [isInspectingBackup, setIsInspectingBackup] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+  const [includeTokensInBackup, setIncludeTokensInBackupState] = useState<boolean>(() =>
+    getBackupIncludeTokens()
+  );
+  const [pendingRestore, setPendingRestore] = useState<{
+    zipPath: string;
+    fileName: string;
+    preview: BackupPreviewInfo;
+  } | null>(null);
   const [isSavingGeneral, setIsSavingGeneral] = useState(false);
   const [directories, setDirectories] = useState<SourceDirectory[]>([]);
   const [defaultInstallDirId, setLocalDefaultInstallDirId] = useState<string>(
@@ -131,6 +149,8 @@ export function GlobalSettingsModal({
       const token = getGitHubToken();
       setGithubTokenInput(token);
       setSavedGithubToken(token);
+      setIncludeTokensInBackupState(getBackupIncludeTokens());
+      setPendingRestore(null);
     }
   }, [isOpen, defaultTab]);
 
@@ -164,11 +184,33 @@ export function GlobalSettingsModal({
     }
   };
 
+  useEffect(() => {
+    if (!pendingRestore) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !isImporting) {
+        e.stopPropagation();
+        setPendingRestore(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [pendingRestore, isImporting]);
+
   if (!isOpen) return null;
+
+  const handleToggleIncludeTokens = () => {
+    const next = !includeTokensInBackup;
+    setIncludeTokensInBackupState(next);
+    setBackupIncludeTokens(next);
+  };
 
   const handleExport = async () => {
     try {
-      const defaultFilename = `SkillHub_Backup_${new Date().toISOString().split("T")[0]}.zip`;
+      const now = new Date();
+      const datePart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
+        now.getDate()
+      ).padStart(2, "0")}`;
+      const defaultFilename = `SkillHub_Backup_${datePart}.zip`;
       const savePath = await save({
         defaultPath: defaultFilename,
         filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
@@ -177,7 +219,12 @@ export function GlobalSettingsModal({
       if (!savePath) return;
 
       setIsExporting(true);
-      await invoke("export_database", { targetPath: savePath });
+      const preferencesJson = collectBackupPreferencesJson(includeTokensInBackup);
+      await invoke("export_database", {
+        targetPath: savePath,
+        includeTokens: includeTokensInBackup,
+        preferencesJson,
+      });
       showToast(`已导出备份至 ${savePath}`, "success");
     } catch (e) {
       console.error("Export failed:", e);
@@ -187,7 +234,7 @@ export function GlobalSettingsModal({
     }
   };
 
-  const handleImport = async () => {
+  const handleSelectBackupFile = async () => {
     try {
       const selectedPath = await open({
         multiple: false,
@@ -196,25 +243,60 @@ export function GlobalSettingsModal({
 
       if (!selectedPath || typeof selectedPath !== "string") return;
 
-      const confirmed = window.confirm(
-        "导入备份将覆盖当前的技能库、提示词与配置。导入前系统会自动备份当前数据，确定继续吗？"
-      );
-      if (!confirmed) return;
+      setIsInspectingBackup(true);
+      const preview = await invoke<BackupPreviewInfo>("inspect_backup_archive", {
+        zipPath: selectedPath,
+      });
+      const fileName = selectedPath.split(/[/\\]/).pop() || selectedPath;
+      setPendingRestore({
+        zipPath: selectedPath,
+        fileName,
+        preview,
+      });
+    } catch (e) {
+      console.error("Inspect backup failed:", e);
+      showToast(`备份包校验失败: ${e}`, "error");
+    } finally {
+      setIsInspectingBackup(false);
+    }
+  };
 
+  const handleConfirmImport = async () => {
+    if (!pendingRestore || isImporting) return;
+    try {
       setIsImporting(true);
-      await invoke("import_database", { zipPath: selectedPath });
+      const result = await invoke<ImportBackupResult>("import_database", {
+        zipPath: pendingRestore.zipPath,
+      });
 
-      showToast("数据恢复成功，即将重新加载应用...", "success");
+      applyRestoredBackupPreferences(result);
+      await emit("skillhub:backup-restored").catch(() => {});
+
+      setPendingRestore(null);
+      showToast("数据恢复成功，正在重新加载...", "success");
 
       setTimeout(() => {
         window.location.reload();
-      }, 1500);
+      }, 600);
     } catch (e) {
       console.error("Import failed:", e);
       showToast(`导入失败: ${e}`, "error");
     } finally {
       setIsImporting(false);
     }
+  };
+
+  const formatBackupTime = (iso: string) => {
+    if (!iso) return "未知时间";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleString("zh-CN", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
   };
 
   // 侧边栏导航项样式
@@ -280,7 +362,7 @@ export function GlobalSettingsModal({
             type="button"
             onClick={onClose}
             aria-label="关闭设置"
-            className="absolute top-4 right-4 p-1.5 rounded-lg text-[var(--color-muted)] hover:bg-black/5 dark:hover:bg-white/10 hover:text-[var(--foreground)] transition-colors z-10 cursor-pointer"
+            className="absolute top-4 right-4 p-1.5 rounded-lg text-[var(--color-muted)] hover:bg-black/5 dark:hover:bg-white/10 hover:text-[var(--foreground)] transition-colors z-20 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -327,8 +409,8 @@ export function GlobalSettingsModal({
                           title="启动时静默隐藏"
                           description={
                             isMac
-                              ? "自启后隐藏主窗口至菜单栏，不打断当前工作"
-                              : "自启后隐藏主窗口至系统托盘，不打断当前工作"
+                              ? "自启后隐藏主窗口至菜单栏"
+                              : "自启后隐藏主窗口至系统托盘"
                           }
                           right={
                             <SettingSwitch
@@ -392,8 +474,8 @@ export function GlobalSettingsModal({
                       </div>
                       <p className="text-[12px] text-[var(--color-muted)] leading-snug pl-6">
                         {isMac
-                          ? "隐藏主窗口，点击菜单栏图标可随时唤出"
-                          : "隐藏主窗口，点击托盘图标可随时唤出"}
+                          ? "隐藏主窗口，点击菜单栏图标随时唤出"
+                          : "隐藏主窗口，点击托盘图标随时唤出"}
                       </p>
                     </button>
 
@@ -474,7 +556,7 @@ export function GlobalSettingsModal({
                     <SettingRow
                       icon={<RefreshCw className="w-4 h-4" />}
                       title="后台自动同步仓库"
-                      description="开启后启动及每小时自动检查仓库更新；关闭则仅手动触发联网"
+                      description="开启后启动及每小时自动检查仓库更新"
                       right={
                         <SettingSwitch
                           ariaLabel="后台自动同步仓库"
@@ -650,9 +732,29 @@ export function GlobalSettingsModal({
                     数据与备份
                   </h3>
                   <p className="text-[12px] text-[var(--color-muted)] mt-1">
-                    导出或恢复本地技能库、提示词与偏好配置
+                    导出或恢复提示词、技能库索引、标签星标、Agent 同步与偏好配置
                   </p>
                 </div>
+
+                <section className="space-y-2">
+                  <h4 className="text-[11.5px] font-medium text-[var(--color-muted)] px-0.5">
+                    导出选项
+                  </h4>
+                  <div className="rounded-xl border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-white/[0.02] overflow-hidden">
+                    <SettingRow
+                      icon={<Key className="w-4 h-4" />}
+                      title="备份包含访问令牌"
+                      description="导出时一并保存 GitHub Token 与私有仓库凭证；如需将备份分享给他人请保持关闭"
+                      right={
+                        <SettingSwitch
+                          checked={includeTokensInBackup}
+                          onChange={handleToggleIncludeTokens}
+                          ariaLabel="备份包含访问令牌"
+                        />
+                      }
+                    />
+                  </div>
+                </section>
 
                 <section className="space-y-2">
                   <h4 className="text-[11.5px] font-medium text-[var(--color-muted)] px-0.5">
@@ -662,12 +764,12 @@ export function GlobalSettingsModal({
                     <SettingRow
                       icon={<Save className="w-4 h-4" />}
                       title="导出备份"
-                      description="将当前技能库、提示词与配置打包为 ZIP 文件保存到本地"
+                      description="打包提示词全文、技能库目录配置、合集与单技能星标标签、Agent 客户端及订阅源为 ZIP（不含本地技能实体文件）"
                       right={
                         <button
                           type="button"
                           onClick={handleExport}
-                          disabled={isExporting}
+                          disabled={isExporting || isImporting}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-white rounded-lg text-[12.5px] font-medium transition-colors disabled:opacity-50 cursor-pointer"
                         >
                           <span>{isExporting ? "导出中..." : "导出"}</span>
@@ -678,15 +780,21 @@ export function GlobalSettingsModal({
                     <SettingRow
                       icon={<Upload className="w-4 h-4" />}
                       title="恢复备份"
-                      description="从历史 ZIP 备份恢复，导入前系统会自动备份当前数据"
+                      description="从历史 ZIP 备份恢复配置与提示词，导入前自动保存当前快照并对齐本机 Agent 软链接"
                       right={
                         <button
                           type="button"
-                          onClick={handleImport}
-                          disabled={isImporting}
+                          onClick={handleSelectBackupFile}
+                          disabled={isInspectingBackup || isImporting || isExporting}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white dark:bg-white/[0.05] border border-black/[0.1] dark:border-white/[0.12] rounded-lg text-[12.5px] font-medium text-[var(--foreground)] hover:bg-black/[0.03] dark:hover:bg-white/[0.08] transition-colors disabled:opacity-50 cursor-pointer"
                         >
-                          <span>{isImporting ? "恢复中..." : "选择文件"}</span>
+                          <span>
+                            {isInspectingBackup
+                              ? "校验中..."
+                              : isImporting
+                                ? "恢复中..."
+                                : "选择文件"}
+                          </span>
                         </button>
                       }
                     />
@@ -697,6 +805,103 @@ export function GlobalSettingsModal({
           </div>
         </div>
       </div>
+
+      {/* 恢复备份预检确认弹窗 */}
+      {pendingRestore && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-black/40 backdrop-blur-[2px]"
+            onClick={() => {
+              if (!isImporting) setPendingRestore(null);
+            }}
+          />
+          <div className="relative z-10 w-full max-w-[440px] rounded-2xl bg-[var(--background)] border border-black/[0.08] dark:border-white/[0.12] shadow-2xl p-5 space-y-4 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h4 className="text-[15px] font-semibold text-[var(--foreground)]">
+                  确认恢复此备份？
+                </h4>
+                <p className="text-[12px] text-[var(--color-muted)] mt-0.5 break-all">
+                  {pendingRestore.fileName}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isImporting}
+                onClick={() => setPendingRestore(null)}
+                className="p-1 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.05] dark:hover:bg-white/[0.06] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-black/[0.07] dark:border-white/[0.1] bg-black/[0.02] dark:bg-white/[0.03] p-3.5 space-y-3">
+              <div className="flex items-center justify-between text-[11.5px] text-[var(--color-muted)]">
+                <span>备份版本：v{pendingRestore.preview.app_version}</span>
+                <span>{formatBackupTime(pendingRestore.preview.export_time)}</span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-[12px]">
+                <div className="rounded-lg bg-white dark:bg-white/[0.04] px-2.5 py-2 border border-black/[0.05] dark:border-white/[0.06]">
+                  <div className="text-[11px] text-[var(--color-muted)]">技能库与索引</div>
+                  <div className="font-medium text-[var(--foreground)] mt-0.5">
+                    {pendingRestore.preview.library_count} 个库 · {pendingRestore.preview.skill_count} 项技能
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-white/[0.04] px-2.5 py-2 border border-black/[0.05] dark:border-white/[0.06]">
+                  <div className="text-[11px] text-[var(--color-muted)]">提示词</div>
+                  <div className="font-medium text-[var(--foreground)] mt-0.5">
+                    {pendingRestore.preview.prompt_count} 条
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-white/[0.04] px-2.5 py-2 border border-black/[0.05] dark:border-white/[0.06]">
+                  <div className="text-[11px] text-[var(--color-muted)]">Agent 客户端</div>
+                  <div className="font-medium text-[var(--foreground)] mt-0.5">
+                    {pendingRestore.preview.agent_count} 个
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-white/[0.04] px-2.5 py-2 border border-black/[0.05] dark:border-white/[0.06]">
+                  <div className="text-[11px] text-[var(--color-muted)]">订阅仓库</div>
+                  <div className="font-medium text-[var(--foreground)] mt-0.5">
+                    {pendingRestore.preview.subscribed_repo_count} 个
+                  </div>
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-black/[0.06] dark:border-white/[0.07] text-[11.5px] text-[var(--color-muted)] space-y-1 leading-relaxed">
+                <div>
+                  • 访问令牌：
+                  {pendingRestore.preview.includes_tokens
+                    ? "该备份包含访问凭证，恢复时将同步覆盖"
+                    : "该备份未含访问凭证，本机已有 Token 将保持不变"}
+                </div>
+                <div>
+                  • 安全保护：覆盖前将自动生成当前数据快照，并按备份记录自动重建或清理本机 Agent 软链接
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isImporting}
+                onClick={() => setPendingRestore(null)}
+                className="px-3.5 py-1.5 rounded-lg text-[12.5px] font-medium text-[var(--foreground)] bg-black/[0.04] dark:bg-white/[0.07] hover:bg-black/[0.08] dark:hover:bg-white/[0.11] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={isImporting}
+                onClick={handleConfirmImport}
+                className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium text-white bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {isImporting ? "正在恢复..." : "确认恢复"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

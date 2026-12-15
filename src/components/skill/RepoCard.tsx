@@ -2,6 +2,7 @@ import React from 'react';
 import { FileCode, Package, Globe, Star } from 'lucide-react';
 import { GroupedRepo, SyncRecord, AgentConfig } from '../../types';
 import { Tooltip } from '../ui/Tooltip';
+import { SyncedAgentsBadges } from './SyncedAgentsBadges';
 import { isRepoStarred } from '../../utils/favoriteStore';
 
 export interface RepoCardProps {
@@ -136,26 +137,15 @@ export const RepoCard: React.FC<RepoCardProps> = ({
                 : 'opacity-0 group-hover:opacity-100 text-[var(--color-muted)] hover:text-amber-500 bg-white/95 dark:bg-black/60 hover:bg-amber-50/90 dark:hover:bg-amber-950/40 shadow-xs backdrop-blur-xs'
             }`}
           >
-            <Star className={`w-4 h-4 ${isStarred ? 'fill-amber-500 text-amber-500' : ''}`} />
+            <Star className={`w-[13px] h-[13px] ${isStarred ? 'fill-amber-500 text-amber-500' : ''}`} />
           </button>
         </Tooltip>
       )}
 
       {/* 底部：同步 Agent 指示器 */}
       {syncedAgents.length > 0 && (
-        <div className="flex -space-x-1 mt-2.5 pt-2 border-t border-black/[0.04]">
-          {syncedAgents.slice(0, 4).map((agent) => (
-            <Tooltip key={agent.id} content={agent.display_name}>
-              <div className="w-5 h-5 rounded-full bg-[var(--color-primary)] border-[1.5px] border-white flex items-center justify-center text-[8px] font-bold text-white cursor-help">
-                {agent.display_name.charAt(0).toUpperCase()}
-              </div>
-            </Tooltip>
-          ))}
-          {syncedAgents.length > 4 && (
-            <div className="w-5 h-5 rounded-full bg-black/10 border-[1.5px] border-white flex items-center justify-center text-[8px] font-bold text-[var(--color-muted)]">
-              +{syncedAgents.length - 4}
-            </div>
-          )}
+        <div className="flex items-center mt-2.5 pt-2 border-t border-black/[0.04]">
+          <SyncedAgentsBadges agents={syncedAgents} maxVisible={4} size="md" />
         </div>
       )}
     </div>

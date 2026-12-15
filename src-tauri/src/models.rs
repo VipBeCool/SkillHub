@@ -71,6 +71,13 @@ pub struct AgentConfig {
     pub skills_path: String,
     pub sync_method: String, // "symlink" or "copy"
     pub version: Option<String>,
+    /// 是否启用该客户端（控制是否出现在技能同步目标候选列表中）
+    #[serde(default = "default_agent_enabled")]
+    pub is_enabled: bool,
+}
+
+fn default_agent_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

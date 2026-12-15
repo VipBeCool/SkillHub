@@ -33,7 +33,7 @@ pub fn get_prompt_groups(state: State<AppState>) -> Result<Vec<PromptGroup>, Str
 }
 
 #[tauri::command]
-pub fn create_prompt_group(state: State<AppState>, name: String, icon: Option<String>, color: Option<String>) -> Result<PromptGroup, String> {
+pub fn create_prompt_group(app: tauri::AppHandle, state: State<AppState>, name: String, icon: Option<String>, color: Option<String>) -> Result<PromptGroup, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
@@ -48,34 +48,42 @@ pub fn create_prompt_group(state: State<AppState>, name: String, icon: Option<St
         "INSERT INTO prompt_groups (id, name, icon, color, sort_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![id, name, icon, color, max_order + 1, now],
     ).map_err(|e| e.to_string())?;
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
 
     Ok(PromptGroup { id, name, icon, color, sort_order: max_order + 1, created_at: now, prompt_count: 0 })
 }
 
 #[tauri::command]
-pub fn update_prompt_group(state: State<AppState>, id: String, name: String, icon: Option<String>, color: Option<String>) -> Result<(), String> {
+pub fn update_prompt_group(app: tauri::AppHandle, state: State<AppState>, id: String, name: String, icon: Option<String>, color: Option<String>) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.execute(
         "UPDATE prompt_groups SET name = ?1, icon = ?2, color = ?3 WHERE id = ?4",
         params![name, icon, color, id],
     ).map_err(|e| e.to_string())?;
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
     Ok(())
 }
 
 #[tauri::command]
-pub fn delete_prompt_group(state: State<AppState>, id: String) -> Result<(), String> {
+pub fn delete_prompt_group(app: tauri::AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.execute("UPDATE prompts SET group_id = NULL WHERE group_id = ?1", params![id]).map_err(|e| e.to_string())?;
     db.execute("DELETE FROM prompt_groups WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
     Ok(())
 }
 
 #[tauri::command]
-pub fn reorder_prompt_groups(state: State<AppState>, ids: Vec<String>) -> Result<(), String> {
+pub fn reorder_prompt_groups(app: tauri::AppHandle, state: State<AppState>, ids: Vec<String>) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     for (i, id) in ids.iter().enumerate() {
         db.execute("UPDATE prompt_groups SET sort_order = ?1 WHERE id = ?2", params![i as i32, id]).map_err(|e| e.to_string())?;
     }
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
     Ok(())
 }
 
@@ -147,6 +155,7 @@ pub fn get_prompts(state: State<AppState>, group_id: Option<String>, search: Opt
 
 #[tauri::command]
 pub fn create_prompt(
+    app: tauri::AppHandle,
     state: State<AppState>,
     title: String, content: String, description: Option<String>,
     group_id: Option<String>, tags: Option<String>, variables: Option<String>,
@@ -169,12 +178,15 @@ pub fn create_prompt(
     let group_name: Option<String> = group_id.as_ref().and_then(|gid| {
         db.query_row("SELECT name FROM prompt_groups WHERE id = ?1", params![gid], |row| row.get(0)).ok()
     });
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
 
     Ok(Prompt { id, title, content, description, group_id, group_name, tags, is_favorite: false, use_count: 0, variables, version: 1, created_at: now.clone(), updated_at: now, deleted_at: None })
 }
 
 #[tauri::command]
 pub fn update_prompt(
+    app: tauri::AppHandle,
     state: State<AppState>,
     id: String, title: String, content: String, description: Option<String>,
     group_id: Option<String>, tags: Option<String>, variables: Option<String>, change_note: Option<String>,
@@ -194,12 +206,14 @@ pub fn update_prompt(
         "UPDATE prompts SET title=?1,content=?2,description=?3,group_id=?4,tags=?5,variables=?6,version=?7,updated_at=?8 WHERE id=?9",
         params![title, content, description, group_id, tags, variables, new_version, now, id],
     ).map_err(|e| e.to_string())?;
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
 
     Ok(())
 }
 
 #[tauri::command]
-pub fn delete_prompts(state: State<AppState>, ids: Vec<String>) -> Result<(), String> {
+pub fn delete_prompts(app: tauri::AppHandle, state: State<AppState>, ids: Vec<String>) -> Result<(), String> {
     if ids.is_empty() { return Ok(()); }
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
@@ -211,11 +225,13 @@ pub fn delete_prompts(state: State<AppState>, ids: Vec<String>) -> Result<(), St
         params.push(rusqlite::types::ToSqlOutput::from(id.clone()));
     }
     db.execute(&query, rusqlite::params_from_iter(params)).map_err(|e| e.to_string())?;
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
     Ok(())
 }
 
 #[tauri::command]
-pub fn restore_prompts(state: State<AppState>, ids: Vec<String>) -> Result<(), String> {
+pub fn restore_prompts(app: tauri::AppHandle, state: State<AppState>, ids: Vec<String>) -> Result<(), String> {
     if ids.is_empty() { return Ok(()); }
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
@@ -223,11 +239,13 @@ pub fn restore_prompts(state: State<AppState>, ids: Vec<String>) -> Result<(), S
     
     let params: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
     db.execute(&query, params.as_slice()).map_err(|e| e.to_string())?;
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
     Ok(())
 }
 
 #[tauri::command]
-pub fn hard_delete_prompts(state: State<AppState>, ids: Vec<String>) -> Result<(), String> {
+pub fn hard_delete_prompts(app: tauri::AppHandle, state: State<AppState>, ids: Vec<String>) -> Result<(), String> {
     if ids.is_empty() { return Ok(()); }
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
@@ -235,13 +253,17 @@ pub fn hard_delete_prompts(state: State<AppState>, ids: Vec<String>) -> Result<(
     
     let params: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
     db.execute(&query, params.as_slice()).map_err(|e| e.to_string())?;
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
     Ok(())
 }
 
 #[tauri::command]
-pub fn empty_trash(state: State<AppState>) -> Result<(), String> {
+pub fn empty_trash(app: tauri::AppHandle, state: State<AppState>) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.execute("DELETE FROM prompts WHERE deleted_at IS NOT NULL", []).map_err(|e| e.to_string())?;
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
     Ok(())
 }
 
@@ -254,28 +276,34 @@ pub fn cleanup_expired_trash(state: State<AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn toggle_prompt_favorite(state: State<AppState>, id: String) -> Result<bool, String> {
+pub fn toggle_prompt_favorite(app: tauri::AppHandle, state: State<AppState>, id: String) -> Result<bool, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let current: bool = db.query_row("SELECT is_favorite FROM prompts WHERE id = ?1", params![id], |row| row.get(0)).map_err(|e| e.to_string())?;
     let new_val = !current;
     db.execute("UPDATE prompts SET is_favorite = ?1 WHERE id = ?2", params![new_val, id]).map_err(|e| e.to_string())?;
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
     Ok(new_val)
 }
 
 #[tauri::command]
-pub fn increment_prompt_use_count(state: State<AppState>, id: String) -> Result<(), String> {
+pub fn increment_prompt_use_count(app: tauri::AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.execute("UPDATE prompts SET use_count = use_count + 1 WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
     Ok(())
 }
 
 #[tauri::command]
-pub fn move_prompts_to_group(state: State<AppState>, ids: Vec<String>, group_id: Option<String>) -> Result<(), String> {
+pub fn move_prompts_to_group(app: tauri::AppHandle, state: State<AppState>, ids: Vec<String>, group_id: Option<String>) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let now = chrono::Utc::now().to_rfc3339();
     for id in &ids {
         db.execute("UPDATE prompts SET group_id = ?1, updated_at = ?2 WHERE id = ?3", params![group_id, now, id]).map_err(|e| e.to_string())?;
     }
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
     Ok(())
 }
 
@@ -296,7 +324,7 @@ pub fn get_prompt_versions(state: State<AppState>, prompt_id: String) -> Result<
 }
 
 #[tauri::command]
-pub fn rollback_prompt_version(state: State<AppState>, prompt_id: String, version_id: String) -> Result<(), String> {
+pub fn rollback_prompt_version(app: tauri::AppHandle, state: State<AppState>, prompt_id: String, version_id: String) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let now = chrono::Utc::now().to_rfc3339();
     let (target_content, target_version): (String, i64) = db.query_row(
@@ -318,6 +346,8 @@ pub fn rollback_prompt_version(state: State<AppState>, prompt_id: String, versio
         "UPDATE prompts SET content = ?1, version = ?2, updated_at = ?3 WHERE id = ?4",
         params![target_content, new_version, now, prompt_id],
     ).map_err(|e| e.to_string())?;
+    drop(db);
+    crate::emit_data_changed(&app, "prompts", "mutation");
 
     Ok(())
 }

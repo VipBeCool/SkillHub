@@ -26,6 +26,17 @@ pub struct AppState {
     pub selected_workspace_id: Mutex<Option<String>>,
 }
 
+/// 向全部窗口广播本地数据变更事件（scope: "prompts" | "skills" | "all", reason: "mutation" | "disk-sync"）
+pub fn emit_data_changed(app: &tauri::AppHandle, scope: &str, reason: &str) {
+    let _ = app.emit(
+        "skillhub:data-changed",
+        serde_json::json!({
+            "scope": scope,
+            "reason": reason,
+        }),
+    );
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -162,6 +173,12 @@ pub fn run() {
                                 let _ = tray_window.show();
                                 let _ = tray_window.set_focus();
                                 let _ = tray_window.emit("tray-panel-shown", ());
+
+                                // 托盘面板弹出后异步检查一次本地磁盘变更（零网络，不阻塞面板秒开）
+                                let app_for_sync = app.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    crate::commands::sync_all_local_directories_if_changed(app_for_sync, false).await;
+                                });
                             }
                         }
                     }
@@ -246,6 +263,44 @@ pub fn run() {
                     }
                 }
             }
+
+            // 启动纯本地、零网络磁盘变更感知：冷启动后台初扫 + 可见窗口每 5 秒浅层目录指纹巡检
+            let app_handle_watch = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                crate::commands::sync_all_local_directories_if_changed(app_handle_watch.clone(), true).await;
+
+                let mut last_fp = crate::commands::snapshot_libraries_shallow_fingerprint(&app_handle_watch).await;
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+
+                loop {
+                    ticker.tick().await;
+                    let main_visible = app_handle_watch
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    let tray_visible = app_handle_watch
+                        .get_webview_window("tray-panel")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if !main_visible && !tray_visible {
+                        continue;
+                    }
+
+                    let current_fp =
+                        crate::commands::snapshot_libraries_shallow_fingerprint(&app_handle_watch).await;
+                    if current_fp != last_fp {
+                        last_fp = current_fp;
+                        crate::commands::sync_all_local_directories_if_changed(
+                            app_handle_watch.clone(),
+                            true,
+                        )
+                        .await;
+                    }
+                }
+            });
             
             Ok(())
         })
@@ -275,7 +330,10 @@ pub fn run() {
             commands::save_skill_content,
             commands::get_agents,
             commands::add_agent,
+            commands::update_agent,
+            commands::toggle_agent_enabled,
             commands::delete_agent,
+            commands::detect_installed_agent_paths,
             commands::sync_skill,
             commands::unsync_skill,
             commands::sync_repo_to_agent,
@@ -335,6 +393,7 @@ pub fn run() {
             commands::get_general_settings,
             commands::update_general_settings,
             commands::export_database,
+            commands::inspect_backup_archive,
             commands::import_database,
             commands::search_github_repositories,
             resource_hub::get_subscribed_repos,
@@ -399,6 +458,12 @@ pub fn run() {
             tauri::WindowEvent::Focused(focused) => {
                 if !focused && window.label() == "tray-panel" {
                     let _ = window.hide();
+                } else if *focused && window.label() == "main" {
+                    // 主窗口重新获得焦点时（例如用户刚在 Finder/资源管理器拷完技能切回），轻量检查一次本地目录变更
+                    let app_for_sync = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        crate::commands::sync_all_local_directories_if_changed(app_for_sync, false).await;
+                    });
                 }
             }
             _ => {}

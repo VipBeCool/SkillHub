@@ -1,3 +1,5 @@
+import { emit } from '@tauri-apps/api/event';
+
 export type TagModule = 'skills' | 'prompts';
 
 export interface TagMeta {
@@ -256,6 +258,7 @@ function saveRepoTagsMap(map: Record<string, string>): void {
     console.warn('保存技能包标签失败:', err);
   }
   window.dispatchEvent(new CustomEvent('skillhub:tag-meta-changed', { detail: { module: 'skills' } }));
+  emit('skillhub:repo-tags-changed').catch(() => {});
 }
 
 export function isCollectionRepo(repo: { repo_type?: string; skills: Array<unknown> }): boolean {

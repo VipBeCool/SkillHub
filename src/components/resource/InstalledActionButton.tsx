@@ -94,10 +94,10 @@ export function InstalledActionButton({
         className={`shrink-0 inline-flex items-center justify-center gap-1 font-medium transition-all cursor-pointer select-none ${
           compact
             ? 'px-2.5 py-1 rounded-lg text-[11.5px] bg-black/[0.04] text-[var(--color-muted)] hover:bg-black/[0.08] hover:text-[var(--foreground)]'
-            : 'px-3.5 py-2 rounded-xl text-[13px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100/80 shadow-xs'
+            : 'px-3.5 py-2 rounded-xl text-[13px] font-semibold bg-[var(--color-primary)]/[0.08] text-[var(--color-primary)] border border-[var(--color-primary)]/20 hover:bg-[var(--color-primary)]/[0.14] shadow-xs'
         }`}
       >
-        <Check className={compact ? 'w-3 h-3 text-emerald-600' : 'w-4 h-4 text-emerald-600'} />
+        <Check className={compact ? 'w-3 h-3 text-[var(--color-primary)]' : 'w-4 h-4 text-[var(--color-primary)]'} />
         <span>{label}</span>
         <ChevronDown
           className={`${compact ? 'w-3 h-3' : 'w-3.5 h-3.5'} opacity-70 transition-transform duration-150 ${

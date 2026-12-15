@@ -189,8 +189,13 @@ export function OpenSkillLibraryModal({ isOpen, onClose, onSuccess }: OpenSkillL
     if (!name || !localPath) return;
     setLoading(true);
     try {
-      const id = await invoke<string>('add_source_directory', { path: localPath, dirType: 'local' });
-      await invoke('scan_and_add_source_directory', { path: localPath, dirType: 'local', strategy: 'none', targetDir: null });
+      // 直接扫描并注册技能库，避免重复插入与重复设置文件夹图标
+      const id = await invoke<string>('scan_and_add_source_directory', {
+        path: localPath,
+        dirType: 'local',
+        strategy: 'none',
+        targetDir: null,
+      });
       onSuccess(id);
       onClose();
     } catch (err) {

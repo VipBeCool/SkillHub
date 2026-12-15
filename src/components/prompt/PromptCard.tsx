@@ -135,7 +135,7 @@ export function PromptCard({ prompt, selected, onSelect, onClick, onDoubleClick,
                       : "opacity-0 group-hover:opacity-100 text-[var(--color-muted)] hover:text-amber-500 hover:bg-amber-50/90"
                   }`}
                 >
-                  <Star className={`w-4 h-4 ${prompt.is_favorite ? "fill-amber-500 text-amber-500" : ""}`} />
+                  <Star className={`w-[13px] h-[13px] ${prompt.is_favorite ? "fill-amber-500 text-amber-500" : ""}`} />
                 </button>
               </Tooltip>
             </div>

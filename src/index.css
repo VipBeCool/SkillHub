@@ -74,6 +74,14 @@
     -webkit-user-select: auto;
   }
 
+  /* 拖动调整左右边栏宽度时锁定全局光标并禁止误选文本 */
+  body.sidebar-resizing,
+  body.sidebar-resizing * {
+    cursor: col-resize !important;
+    user-select: none !important;
+    -webkit-user-select: none !important;
+  }
+
   /* Tauri Custom Titlebar Drag Region */
   [data-tauri-drag-region] {
     -webkit-app-region: drag;
@@ -309,4 +317,82 @@ body > div[style*="overflow: hidden"][style*="position: fixed"] {
   animation: bookmarkTabPopSpring 400ms cubic-bezier(0.16, 1, 0.3, 1) both;
   transform-origin: 100% 50%; /* 绝对锁死右侧与主弹窗的接缝，右边缘坐标恒定不变 */
   will-change: transform, opacity;
+}
+
+/* 关于弹窗 GitHub Star 五角星轻量微倾闪烁与暖金光晕动效 */
+@keyframes starTwinkleFloat {
+  0%, 58%, 100% {
+    transform: rotate(0deg) scale(1);
+  }
+  66% {
+    transform: rotate(-12deg) scale(1.18);
+  }
+  74% {
+    transform: rotate(10deg) scale(1.12);
+  }
+  82% {
+    transform: rotate(-4deg) scale(1.04);
+  }
+  90% {
+    transform: rotate(0deg) scale(1);
+  }
+}
+
+@keyframes starHaloPulse {
+  0%, 58%, 100% {
+    transform: scale(0.75);
+    opacity: 0;
+  }
+  70% {
+    transform: scale(1.65);
+    opacity: 0.45;
+  }
+  92% {
+    transform: scale(2.05);
+    opacity: 0;
+  }
+}
+
+.animate-star-twinkle {
+  animation: starTwinkleFloat 3.2s ease-in-out infinite;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+.animate-star-halo {
+  animation: starHaloPulse 3.2s ease-out infinite;
+  transform-origin: center center;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-star-twinkle,
+  .animate-star-halo,
+  .animate-agent-marquee {
+    animation: none;
+  }
+}
+
+/* 空状态 AI Agent 品牌 Logo 无缝滚动走马灯与边缘渐隐遮罩 */
+@keyframes agentMarqueeScroll {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.animate-agent-marquee {
+  animation: agentMarqueeScroll 45s linear infinite;
+  will-change: transform;
+}
+
+.agent-marquee-wrap:hover .animate-agent-marquee {
+  animation-play-state: paused;
+}
+
+.agent-marquee-mask {
+  mask-image: linear-gradient(to right, transparent, black 10%, black 90%, transparent);
+  -webkit-mask-image: linear-gradient(to right, transparent, black 10%, black 90%, transparent);
 }

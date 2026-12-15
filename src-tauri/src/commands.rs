@@ -177,7 +177,7 @@ pub fn get_git_remote_url(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn delete_skill_by_path(state: State<'_, AppState>, path: String) -> Result<(), String> {
+pub fn delete_skill_by_path(app: tauri::AppHandle, state: State<'_, AppState>, path: String) -> Result<(), String> {
     let db = state.db.lock().unwrap();
     
     // `path` 是前端传入的仓库目录路径，我们需要匹配所有 `local_path` 在该目录下的技能
@@ -189,6 +189,7 @@ pub fn delete_skill_by_path(state: State<'_, AppState>, path: String) -> Result<
         .map_err(|e| e.to_string())?
         .filter_map(|r| r.ok())
         .collect();
+    drop(stmt);
     
     for skill_id in skill_ids {
         // 清理绑定的 Agent 同步记录和软链接
@@ -210,12 +211,15 @@ pub fn delete_skill_by_path(state: State<'_, AppState>, path: String) -> Result<
     
     // 尝试删除可能直接注册为 source_directory 的目录记录
     let _ = db.execute("DELETE FROM source_directories WHERE path = ?1", rusqlite::params![path]);
+    drop(db);
     
     // 物理删除目录
     let p = Path::new(&path);
     if p.exists() && p.is_dir() {
         std::fs::remove_dir_all(p).map_err(|e| format!("无法删除目录: {}", e))?;
     }
+
+    crate::emit_data_changed(&app, "skills", "mutation");
     
     Ok(())
 }
@@ -258,6 +262,7 @@ pub fn get_repositories_with_skills(state: State<'_, AppState>) -> Result<Vec<Gr
 
 #[tauri::command]
 pub fn update_skill_metadata(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
     name: String,
@@ -265,41 +270,62 @@ pub fn update_skill_metadata(
     category: String,
     tags: Option<String>,
 ) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    crate::db::update_skill_metadata(&db, &id, &name, &description, &category, tags.as_deref())
+    {
+        let db = state.db.lock().unwrap();
+        crate::db::update_skill_metadata(&db, &id, &name, &description, &category, tags.as_deref())?;
+    }
+    crate::emit_data_changed(&app, "skills", "mutation");
+    Ok(())
 }
 
 #[tauri::command]
 pub fn update_skill_tags(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
     tags: Option<String>,
 ) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    crate::db::update_skill_tags(&db, &id, tags.as_deref())
-}
-
-#[tauri::command]
-pub fn increment_skill_use_count(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    crate::db::increment_skill_use_count(&db, &id)
-}
-
-#[tauri::command]
-pub fn toggle_skill_favorite(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    crate::db::toggle_skill_favorite(&db, &id)
-}
-
-#[tauri::command]
-pub fn add_source_directory(state: State<'_, AppState>, path: String, dir_type: String) -> Result<String, String> {
-    let db = state.db.lock().unwrap();
-    let result = crate::db::insert_source_directory(&db, &path, &dir_type);
-    
-    if result.is_ok() {
-        set_folder_icon(&path);
+    {
+        let db = state.db.lock().unwrap();
+        crate::db::update_skill_tags(&db, &id, tags.as_deref())?;
     }
-    
+    crate::emit_data_changed(&app, "skills", "mutation");
+    Ok(())
+}
+
+#[tauri::command]
+pub fn increment_skill_use_count(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    {
+        let db = state.db.lock().unwrap();
+        crate::db::increment_skill_use_count(&db, &id)?;
+    }
+    crate::emit_data_changed(&app, "skills", "mutation");
+    Ok(())
+}
+
+#[tauri::command]
+pub fn toggle_skill_favorite(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    {
+        let db = state.db.lock().unwrap();
+        crate::db::toggle_skill_favorite(&db, &id)?;
+    }
+    crate::emit_data_changed(&app, "skills", "mutation");
+    Ok(())
+}
+
+#[tauri::command]
+pub fn add_source_directory(app: tauri::AppHandle, state: State<'_, AppState>, path: String, dir_type: String) -> Result<String, String> {
+    let normalized = normalize_folder_path(&path);
+    let result = {
+        let db = state.db.lock().unwrap();
+        crate::db::insert_source_directory(&db, &normalized, &dir_type)
+    };
+
+    if result.is_ok() {
+        ensure_folder_icon(&normalized);
+        crate::emit_data_changed(&app, "skills", "mutation");
+    }
+
     result
 }
 
@@ -317,6 +343,10 @@ fn copy_dir_all(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> 
         
         // 跳过体积大且无关的目录
         if ty.is_dir() && (fname_str == "node_modules" || fname_str == ".git" || fname_str == "dist" || fname_str == "build" || fname_str == "target") {
+            continue;
+        }
+        // 跳过文件夹自定义图标与系统隐藏元数据文件，避免污染目标目录
+        if !ty.is_dir() && is_folder_icon_metadata_file(&fname_str) {
             continue;
         }
         
@@ -459,6 +489,7 @@ pub async fn scan_and_add_source_directory(
         }
     }
 
+    let final_path = normalize_folder_path(&final_path);
     let path_clone = final_path.clone();
     
     // Scan for skills in a background thread
@@ -469,20 +500,24 @@ pub async fn scan_and_add_source_directory(
     .map_err(|e| format!("Scan task panicked: {}", e))?
     ?;
     
-    let mut db = state.db.lock().unwrap();
-    
-    // 1. Insert directory using the final_path
-    let dir_id = crate::db::insert_source_directory(&db, &final_path, &dir_type)?;
-    
-    set_folder_icon(&final_path);
-    
-    // 2. Begin transaction and insert skills
-    let tx = db.transaction().map_err(|e| e.to_string())?;
-    for skill in skills {
-        crate::db::insert_skill(&tx, &skill, &dir_id, &dir_type)?;
-    }
-    tx.commit().map_err(|e| e.to_string())?;
+    let dir_id = {
+        let mut db = state.db.lock().unwrap();
+        
+        // 1. Insert directory using the final_path
+        let dir_id = crate::db::insert_source_directory(&db, &final_path, &dir_type)?;
+        
+        // 2. Begin transaction and insert skills
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        for skill in skills {
+            crate::db::insert_skill(&tx, &skill, &dir_id, &dir_type)?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        dir_id
+    };
 
+    // 在释放数据库锁后再补齐文件夹图标，避免阻塞并发数据库操作
+    ensure_folder_icon(&final_path);
+    crate::emit_data_changed(&app, "skills", "mutation");
     
     Ok(dir_id)
 }
@@ -570,7 +605,7 @@ pub async fn cancel_github_clone(state: State<'_, AppState>, target_dir: String)
 
 #[tauri::command]
 pub async fn import_local_skills_to_workspace(
-    _app: tauri::AppHandle,
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     path: String,
     strategy: Option<String>,
@@ -664,6 +699,8 @@ pub async fn import_local_skills_to_workspace(
         crate::db::insert_skill(&tx, &skill, &source_dir_id, &source_type)?;
     }
     tx.commit().map_err(|e| e.to_string())?;
+    drop(db);
+    crate::emit_data_changed(&app, "skills", "mutation");
 
     Ok(())
 }
@@ -780,63 +817,377 @@ pub async fn import_github_skills_to_workspace(
     );
 
     tx.commit().map_err(|e| e.to_string())?;
+    drop(db);
+    crate::emit_data_changed(&app, "skills", "mutation");
     
     Ok(())
 }
 
-fn sync_skills_to_db(db: &mut rusqlite::Connection, path: &Path, source_dir_id: &str, source_type: &str) -> Result<(), String> {
-    let skills = scanner::scan_directory(path).unwrap_or_default();
-    let tx = db.transaction().map_err(|e| e.to_string())?;
-    
-    let mut current_paths = std::collections::HashSet::new();
-    for skill in &skills {
-        crate::db::insert_skill(&tx, skill, source_dir_id, source_type)?;
-        current_paths.insert(skill.local_path.clone());
-    }
-    
-    // 查询该目录下的所有旧技能记录，如果有不存在于 current_paths 中的，就予以删除
-    let mut existing_skills: Vec<(String, String)> = Vec::new();
+/// 将已扫描出的技能列表与数据库做增量差异比对并同步：
+/// - 严格保留已有技能的 tags / is_favorite / use_count / installed_at；
+/// - 若无任何新增、删除、元数据变化或幽灵仓库，跳过写事务并返回 false。
+fn sync_scanned_skills_to_db(
+    db: &mut rusqlite::Connection,
+    skills: &[crate::scanner::ScannedSkill],
+    source_dir_id: &str,
+    source_type: &str,
+) -> Result<bool, String> {
+    use std::collections::{HashMap, HashSet};
+
+    // 1. 读取数据库中该技能库下现有的非线上技能
+    let mut existing_map: HashMap<String, (String, String, String, String, String, String)> =
+        HashMap::new();
     {
-        let mut stmt = tx.prepare("SELECT id, local_path FROM skills WHERE source_dir_id = ?1 AND source_type != 'online'").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(rusqlite::params![source_dir_id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|e| e.to_string())?;
-        for row in rows {
-            if let Ok(r) = row {
-                existing_skills.push(r);
-            }
-        }
-    }
-        
-    for (id, local_path) in existing_skills {
-        if !current_paths.contains(&local_path) {
-            // 如果本地文件已经删除，从数据库中一并删除该记录及绑定的同步状态
-            let records = crate::db::get_sync_records_for_skill(&tx, &id).unwrap_or_default();
-            for record in records {
-                let _ = crate::agent_sync::remove_symlink(&record.synced_path);
-                let _ = crate::db::remove_sync_record(&tx, &id, &record.agent_id);
-            }
-            let _ = tx.execute("DELETE FROM skills WHERE id = ?1", rusqlite::params![id]);
+        let mut stmt = db
+            .prepare(
+                "SELECT id, local_path, name, description, updated_at, category, skill_scope
+                 FROM skills
+                 WHERE source_dir_id = ?1 AND source_type != 'online'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params![source_dir_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?
+                        .unwrap_or_else(|| "repo".to_string()),
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            existing_map.insert(row.1, (row.0, row.2, row.3, row.4, row.5, row.6));
         }
     }
 
-    // 清理 repositories 中物理路径已不存在的幽灵记录
-    if let Ok(mut stmt) = tx.prepare("SELECT id, local_path FROM repositories WHERE source_dir_id = ?1") {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![source_dir_id], |row| Ok((row.get(0)?, row.get(1)?))) {
-            let stale_repo_ids: Vec<String> = rows.filter_map(|r| r.ok())
-                .filter(|(_, p): &(String, String)| !Path::new(p).exists())
-                .map(|(id, _)| id)
-                .collect();
-            for repo_id in stale_repo_ids {
-                let _ = tx.execute("DELETE FROM repositories WHERE id = ?1", rusqlite::params![repo_id]);
+    // 2. 检测 repositories 中物理路径已不存在的幽灵记录
+    let mut stale_repo_ids: Vec<String> = Vec::new();
+    if let Ok(mut stmt) =
+        db.prepare("SELECT id, local_path FROM repositories WHERE source_dir_id = ?1")
+    {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![source_dir_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (repo_id, local_path) in rows.flatten() {
+                if !Path::new(&local_path).exists() {
+                    stale_repo_ids.push(repo_id);
+                }
             }
         }
     }
-    
+
+    // 3. 计算实际变更集合
+    let mut current_paths: HashSet<&str> = HashSet::with_capacity(skills.len());
+    let mut skills_to_upsert: Vec<&crate::scanner::ScannedSkill> = Vec::new();
+
+    for skill in skills {
+        current_paths.insert(skill.local_path.as_str());
+        match existing_map.get(&skill.local_path) {
+            // 仅当内容字段变化，或磁盘文件修改时间晚于数据库记录时间时才更新（避免用户点星标/改标签刷新 updated_at 后被误判为文件变更）
+            Some((_, name, description, db_updated_at, category, skill_scope))
+                if name == &skill.name
+                    && description == &skill.description
+                    && &skill.updated_at <= db_updated_at
+                    && category == &skill.category
+                    && skill_scope == &skill.skill_scope => {}
+            _ => skills_to_upsert.push(skill),
+        }
+    }
+
+    let skills_to_delete: Vec<String> = existing_map
+        .iter()
+        .filter(|(local_path, _)| !current_paths.contains(local_path.as_str()))
+        .map(|(_, (id, ..))| id.clone())
+        .collect();
+
+    if skills_to_upsert.is_empty() && skills_to_delete.is_empty() && stale_repo_ids.is_empty() {
+        return Ok(false);
+    }
+
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+
+    for skill in skills_to_upsert {
+        crate::db::insert_skill(&tx, skill, source_dir_id, source_type)?;
+    }
+
+    for id in skills_to_delete {
+        // 如果本地文件已被删除，同步清理绑定的受管软链接与数据库记录
+        let records = crate::db::get_sync_records_for_skill(&tx, &id).unwrap_or_default();
+        for record in records {
+            let _ = crate::agent_sync::remove_only_if_symlink(&record.synced_path);
+            let _ = crate::db::remove_sync_record(&tx, &id, &record.agent_id);
+        }
+        let _ = tx.execute("DELETE FROM skills WHERE id = ?1", rusqlite::params![id]);
+    }
+
+    for repo_id in stale_repo_ids {
+        let _ = tx.execute("DELETE FROM repositories WHERE id = ?1", rusqlite::params![repo_id]);
+    }
+
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(true)
+}
+
+/// 扫描并同步单个技能库目录（目录缺失/未挂载时直接跳过，防止误删数据库元数据）
+async fn rescan_and_sync_dir_async(
+    state: &AppState,
+    path: String,
+    source_dir_id: String,
+    source_type: String,
+) -> Result<bool, String> {
+    let dir_path = PathBuf::from(&path);
+    if !dir_path.exists() || !dir_path.is_dir() {
+        return Ok(false);
+    }
+
+    let scanned = tauri::async_runtime::spawn_blocking(move || {
+        scanner::scan_directory(&dir_path)
+    })
+    .await
+    .map_err(|e| format!("Scan task panicked: {}", e))??;
+
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    sync_scanned_skills_to_db(&mut db, &scanned, &source_dir_id, &source_type)
+}
+
+/// 极轻量计算技能库浅层目录指纹（仅读取目录/文件元数据，不读正文内容，用于感知手动拷贝/删除/修改）
+pub fn compute_libraries_shallow_fingerprint(paths: &[String]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn should_skip_dir(name: &str) -> bool {
+        let whitelisted = [
+            ".claude",
+            ".agents",
+            ".cursor",
+            ".codex",
+            ".hermes-plugin",
+            ".kimi-plugin",
+        ];
+        if whitelisted.iter().any(|w| *w == name) {
+            return false;
+        }
+        name.starts_with('.')
+            || name == "node_modules"
+            || name == "target"
+            || name == "dist"
+            || name == "build"
+            || name == "out"
+    }
+
+    fn hash_dir_shallow(
+        dir: &Path,
+        depth: usize,
+        max_depth: usize,
+        visited: &mut usize,
+        max_entries: usize,
+        hasher: &mut DefaultHasher,
+    ) {
+        if *visited >= max_entries {
+            return;
+        }
+        let Ok(meta) = std::fs::metadata(dir) else {
+            0u8.hash(hasher);
+            return;
+        };
+        if !meta.is_dir() {
+            return;
+        }
+        1u8.hash(hasher);
+        if let Ok(modified) = meta.modified() {
+            if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                dur.as_nanos().hash(hasher);
+            }
+        }
+
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        for entry in read_dir.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if is_folder_icon_metadata_file(&fname) {
+                continue;
+            }
+            entries.push((fname, entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (fname, entry_path) in entries {
+            if *visited >= max_entries {
+                break;
+            }
+            *visited += 1;
+
+            let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            let is_dir = entry_meta.is_dir();
+            if is_dir && should_skip_dir(&fname) {
+                continue;
+            }
+
+            fname.hash(hasher);
+            is_dir.hash(hasher);
+            if !is_dir {
+                entry_meta.len().hash(hasher);
+            }
+            if let Ok(modified) = entry_meta.modified() {
+                if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                    dur.as_nanos().hash(hasher);
+                }
+            }
+
+            if is_dir && depth < max_depth {
+                hash_dir_shallow(&entry_path, depth + 1, max_depth, visited, max_entries, hasher);
+            }
+        }
+    }
+
+    let mut sorted_paths: Vec<&String> = paths.iter().collect();
+    sorted_paths.sort();
+
+    let mut hasher = DefaultHasher::new();
+    let mut visited = 0usize;
+    for p in sorted_paths {
+        p.hash(&mut hasher);
+        hash_dir_shallow(Path::new(p), 0, 3, &mut visited, 4000, &mut hasher);
+    }
+    hasher.finish()
+}
+
+/// 采样当前全部技能库的浅层目录指纹（仅在后台可见窗口巡检时调用）
+pub async fn snapshot_libraries_shallow_fingerprint(app: &tauri::AppHandle) -> u64 {
+    let dir_paths: Vec<String> = {
+        let state = app.state::<AppState>();
+        let Ok(db) = state.db.lock() else {
+            return 0;
+        };
+        crate::db::get_source_directories(&db)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d.path)
+            .collect()
+    };
+    if dir_paths.is_empty() {
+        return 0;
+    }
+    tauri::async_runtime::spawn_blocking(move || compute_libraries_shallow_fingerprint(&dir_paths))
+        .await
+        .unwrap_or(0)
+}
+
+static LOCAL_RESCAN_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LAST_LOCAL_RESCAN_MS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+
+/// 纯本地、零网络增量同步全部已注册技能库：
+/// 感知用户通过 Finder / 资源管理器直接拷入、删除或编辑的技能，若有实际变化则广播刷新主窗口与托盘面板。
+pub async fn sync_all_local_directories_if_changed(app: tauri::AppHandle, force: bool) -> bool {
+    use std::sync::atomic::Ordering;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if !force {
+        let last_ms = LAST_LOCAL_RESCAN_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last_ms) < 2000 {
+            return false;
+        }
+    }
+
+    if LOCAL_RESCAN_RUNNING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+
+    struct ResetRunningGuard;
+    impl Drop for ResetRunningGuard {
+        fn drop(&mut self) {
+            LOCAL_RESCAN_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _guard = ResetRunningGuard;
+    LAST_LOCAL_RESCAN_MS.store(now_ms, Ordering::Relaxed);
+
+    let state = app.state::<AppState>();
+    let dirs = {
+        let Ok(db) = state.db.lock() else {
+            return false;
+        };
+        crate::db::get_source_directories(&db).unwrap_or_default()
+    };
+
+    if dirs.is_empty() {
+        return false;
+    }
+
+    // 跳过正处于 git clone 过程中的技能库，避免扫描半成品目录
+    let active_clones: Vec<String> = state
+        .clone_cancel_tokens
+        .lock()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let eligible_dirs: Vec<(String, String, String)> = dirs
+        .into_iter()
+        .filter(|d| {
+            let p = Path::new(&d.path);
+            if !p.exists() || !p.is_dir() {
+                return false;
+            }
+            let norm_dir = d.path.replace('\\', "/");
+            !active_clones.iter().any(|c| {
+                let norm_c = c.replace('\\', "/");
+                norm_c == norm_dir || norm_c.starts_with(&format!("{}/", norm_dir.trim_end_matches('/')))
+            })
+        })
+        .map(|d| (d.id, d.path, d.source_type))
+        .collect();
+
+    if eligible_dirs.is_empty() {
+        return false;
+    }
+
+    // 在独立阻塞线程池中完成全部磁盘扫描，不阻塞数据库互斥锁
+    let scan_results = tauri::async_runtime::spawn_blocking(move || {
+        let mut results = Vec::with_capacity(eligible_dirs.len());
+        for (dir_id, dir_path, source_type) in eligible_dirs {
+            if let Ok(scanned) = scanner::scan_directory(Path::new(&dir_path)) {
+                results.push((dir_id, source_type, scanned));
+            }
+        }
+        results
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut any_changed = false;
+    {
+        if let Ok(mut db) = state.db.lock() {
+            for (dir_id, source_type, scanned) in scan_results {
+                if let Ok(true) = sync_scanned_skills_to_db(&mut db, &scanned, &dir_id, &source_type)
+                {
+                    any_changed = true;
+                }
+            }
+        }
+    }
+
+    if any_changed {
+        crate::emit_data_changed(&app, "skills", "disk-sync");
+    }
+
+    any_changed
 }
 
 #[tauri::command]
-pub async fn pull_repository(state: State<'_, AppState>, path: String) -> Result<String, String> {
+pub async fn pull_repository(app: tauri::AppHandle, state: State<'_, AppState>, path: String) -> Result<String, String> {
     let target_path = Path::new(&path);
     
     // 完整 Git 仓库优先走增量 git pull；仅无 .git/objects 的提取型单技能走子目录更新
@@ -848,69 +1199,76 @@ pub async fn pull_repository(state: State<'_, AppState>, path: String) -> Result
         crate::git_engine::pull_repository(target_path).await?
     };
     
-    let mut db = state.db.lock().unwrap();
-    let (source_dir_id, source_type): (String, String) = db.query_row(
-        "SELECT id, source_type FROM source_directories WHERE path = ?1",
-        rusqlite::params![path],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).map_err(|e| e.to_string())?;
+    let (source_dir_id, source_type): (String, String) = {
+        let db = state.db.lock().unwrap();
+        db.query_row(
+            "SELECT id, source_type FROM source_directories WHERE path = ?1",
+            rusqlite::params![path],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(|e| e.to_string())?
+    };
 
-    // Perform database synchronization
-    sync_skills_to_db(&mut db, target_path, &source_dir_id, &source_type)?;
+    // 在释放锁后异步扫描再增量同步数据库
+    let _ = rescan_and_sync_dir_async(&state, path, source_dir_id, source_type).await?;
+    crate::emit_data_changed(&app, "skills", "mutation");
     
     Ok(msg)
 }
 
 #[tauri::command]
-pub async fn rescan_directory(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    let mut db = state.db.lock().unwrap();
+pub async fn rescan_directory(app: tauri::AppHandle, state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let (source_dir_id, resolved_path, source_type) = {
+        let db = state.db.lock().unwrap();
 
-    // 优先按仓库根目录 path 或 id 精确匹配；若传入子仓库路径，则回退匹配所属的最深层根目录
-    let matched_dir: Option<(String, String, String)> = db.query_row(
-        "SELECT id, path, source_type FROM source_directories WHERE path = ?1 OR id = ?1",
-        rusqlite::params![path],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).ok();
+        // 优先按仓库根目录 path 或 id 精确匹配；若传入子仓库路径，则回退匹配所属的最深层根目录
+        let matched_dir: Option<(String, String, String)> = db.query_row(
+            "SELECT id, path, source_type FROM source_directories WHERE path = ?1 OR id = ?1",
+            rusqlite::params![path],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).ok();
 
-    let (source_dir_id, resolved_path, source_type) = match matched_dir {
-        Some(row) => row,
-        None => {
-            let dirs = crate::db::get_source_directories(&db)?;
-            let norm_input = Path::new(&path);
-            dirs.into_iter()
-                .filter(|d| norm_input.starts_with(Path::new(&d.path)))
-                .max_by_key(|d| d.path.len())
-                .map(|d| (d.id, d.path, d.source_type))
-                .ok_or_else(|| format!("未找到对应的技能库目录: {}", path))?
+        match matched_dir {
+            Some(row) => row,
+            None => {
+                let dirs = crate::db::get_source_directories(&db)?;
+                let norm_input = Path::new(&path);
+                dirs.into_iter()
+                    .filter(|d| norm_input.starts_with(Path::new(&d.path)))
+                    .max_by_key(|d| d.path.len())
+                    .map(|d| (d.id, d.path, d.source_type))
+                    .ok_or_else(|| format!("未找到对应的技能库目录: {}", path))?
+            }
         }
     };
 
-    // Perform database synchronization
-    sync_skills_to_db(&mut db, Path::new(&resolved_path), &source_dir_id, &source_type)?;
+    let _ = rescan_and_sync_dir_async(&state, resolved_path, source_dir_id, source_type).await?;
+    crate::emit_data_changed(&app, "skills", "mutation");
 
     Ok(())
 }
 
 #[tauri::command]
-pub async fn update_source_directory_path(state: State<'_, AppState>, id: String, new_path: String) -> Result<(), String> {
+pub async fn update_source_directory_path(app: tauri::AppHandle, state: State<'_, AppState>, id: String, new_path: String) -> Result<(), String> {
+    let normalized_new_path = normalize_folder_path(&new_path);
     let old_path = {
         let db = state.db.lock().unwrap();
         let old = crate::db::get_source_directory_by_id(&db, &id).ok().flatten().map(|d| d.path);
         db.execute(
             "UPDATE source_directories SET path = ?1 WHERE id = ?2",
-            rusqlite::params![new_path, id],
+            rusqlite::params![normalized_new_path, id],
         ).map_err(|e| format!("Failed to update path: {}", e))?;
         old
     };
     
     if let Some(old) = old_path {
-        if old != new_path {
-            remove_folder_icon(&old);
-            set_folder_icon(&new_path);
+        let normalized_old = normalize_folder_path(&old);
+        if normalized_old != normalized_new_path {
+            remove_folder_icon(&normalized_old);
+            ensure_folder_icon(&normalized_new_path);
         }
     }
     
-    rescan_directory(state, new_path).await?;
+    rescan_directory(app, state, normalized_new_path).await?;
     
     Ok(())
 }
@@ -1182,6 +1540,36 @@ pub fn open_with_app(file_path: String, app_path: String) -> Result<(), String> 
 use crate::models::{AgentConfig, SyncRecord};
 use crate::agent_sync;
 
+/// 解析技能实际需要创建软链接的源路径（若是入口文档如 SKILL.md 则指向其所在目录）
+fn resolve_skill_source_path(skill_path: &str) -> std::path::PathBuf {
+    let mut actual_source_path = std::path::PathBuf::from(skill_path);
+    let is_skill_md = actual_source_path.file_name().map_or(false, |n| {
+        let n_lower = n.to_string_lossy().to_lowercase();
+        n_lower == "skill.md" || n_lower == "skill.mdx" || n_lower == "design.md"
+    });
+    if is_skill_md {
+        if let Some(parent) = actual_source_path.parent() {
+            actual_source_path = parent.to_path_buf();
+        }
+    }
+    actual_source_path
+}
+
+/// 清理某个 Agent 名下记录在数据库中的全部磁盘软链接
+fn remove_all_symlinks_for_agent(db: &rusqlite::Connection, agent_id: &str) -> usize {
+    let mut removed = 0usize;
+    if let Ok(mut stmt) = db.prepare("SELECT synced_path FROM sync_records WHERE agent_id = ?1") {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![agent_id], |row| row.get::<_, String>(0)) {
+            for synced_path in rows.flatten() {
+                if agent_sync::remove_symlink(&synced_path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
 #[tauri::command]
 pub fn get_agents(state: State<'_, AppState>) -> Result<Vec<AgentConfig>, String> {
     let db = state.db.lock().unwrap();
@@ -1194,10 +1582,105 @@ pub fn add_agent(state: State<'_, AppState>, agent: AgentConfig) -> Result<(), S
     crate::db::insert_agent_config(&db, &agent)
 }
 
+/// 按 ID 更新客户端配置；若修改了 skills_path，自动将已同步的技能软链接迁移至新目录
+#[tauri::command]
+pub fn update_agent(state: State<'_, AppState>, agent: AgentConfig) -> Result<usize, String> {
+    let db = state.db.lock().unwrap();
+
+    let old_skills_path: String = db
+        .query_row(
+            "SELECT skills_path FROM agent_configs WHERE id = ?1",
+            rusqlite::params![agent.id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "未找到对应的客户端配置".to_string())?;
+
+    let path_changed = old_skills_path.trim() != agent.skills_path.trim();
+    // 迁移前先获取仍有效的同步记录（同时顺带清理用户手动删掉的失效记录）
+    let existing_records = if path_changed {
+        crate::db::get_sync_records_for_agent(&db, &agent.id)?
+    } else {
+        Vec::new()
+    };
+
+    crate::db::update_agent_config(&db, &agent)?;
+
+    let mut migrated_count = 0usize;
+    if path_changed && !existing_records.is_empty() {
+        for record in existing_records {
+            let skill_info: Result<(String, String), _> = db.query_row(
+                "SELECT local_path, name FROM skills WHERE id = ?1",
+                rusqlite::params![record.skill_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            );
+
+            if let Ok((skill_path, skill_name)) = skill_info {
+                let actual_source = resolve_skill_source_path(&skill_path);
+                let actual_source_str = actual_source.to_string_lossy().to_string();
+                let new_synced_path =
+                    agent_sync::create_symlink(&actual_source_str, &agent.skills_path, &skill_name)?;
+
+                if new_synced_path != record.synced_path {
+                    let _ = agent_sync::remove_symlink(&record.synced_path);
+                }
+
+                let updated_record = SyncRecord {
+                    skill_id: record.skill_id,
+                    agent_id: record.agent_id,
+                    sync_type: record.sync_type,
+                    synced_path: new_synced_path,
+                    synced_at: chrono::Utc::now().to_rfc3339(),
+                    status: "success".to_string(),
+                };
+                crate::db::insert_sync_record(&db, &updated_record)?;
+                migrated_count += 1;
+            }
+        }
+    }
+
+    Ok(migrated_count)
+}
+
+/// 切换客户端启用/停用状态；停用时按需清理该客户端已同步的磁盘软链接及同步记录
+#[tauri::command]
+pub fn toggle_agent_enabled(
+    state: State<'_, AppState>,
+    id: String,
+    is_enabled: bool,
+    clear_symlinks: bool,
+) -> Result<usize, String> {
+    let db = state.db.lock().unwrap();
+    let mut cleared = 0usize;
+    if !is_enabled && clear_symlinks {
+        cleared = remove_all_symlinks_for_agent(&db, &id);
+        crate::db::clear_sync_records_for_agent(&db, &id)?;
+    }
+    crate::db::set_agent_enabled(&db, &id, is_enabled)?;
+    Ok(cleared)
+}
+
 #[tauri::command]
 pub fn delete_agent(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let db = state.db.lock().unwrap();
+    // 删除配置前先清理磁盘上的对应软链接，避免留下孤立符号链接
+    let _ = remove_all_symlinks_for_agent(&db, &id);
     crate::db::delete_agent_config(&db, &id)
+}
+
+/// 轻量只读探测用户主目录下存在哪些客户端特征目录（用于预设列表智能置顶“已检测”）
+#[tauri::command]
+pub fn detect_installed_agent_paths(rel_paths: Vec<String>) -> Vec<String> {
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        return Vec::new();
+    };
+    let home_path = std::path::PathBuf::from(home);
+    rel_paths
+        .into_iter()
+        .filter(|rel| {
+            let trimmed = rel.trim();
+            !trimmed.is_empty() && !trimmed.contains("..") && home_path.join(trimmed).exists()
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -1205,8 +1688,6 @@ pub fn sync_skill(state: State<'_, AppState>, skill_id: String, agent_id: String
     let db = state.db.lock().unwrap();
     
     // 1. Fetch skill and agent to get their paths
-    // Actually we need `get_skill` and `get_agent_config` functions in `db.rs` which we didn't add.
-    // Instead of doing multiple queries here, we can do it with inline queries or add to db.rs.
     let skill_path: String = db.query_row(
         "SELECT local_path FROM skills WHERE id = ?1",
         rusqlite::params![skill_id],
@@ -1226,18 +1707,7 @@ pub fn sync_skill(state: State<'_, AppState>, skill_id: String, agent_id: String
     ).map_err(|e| e.to_string())?;
 
     // 2. Determine actual source path to symlink
-    let mut actual_source_path = std::path::PathBuf::from(&skill_path);
-    let is_skill_md = actual_source_path.file_name().map_or(false, |n| {
-        let n_lower = n.to_string_lossy().to_lowercase();
-        n_lower == "skill.md" || n_lower == "skill.mdx" || n_lower == "design.md"
-    });
-    
-    // If it's a folder-based skill (identified by SKILL.md), symlink the entire folder
-    if is_skill_md {
-        if let Some(parent) = actual_source_path.parent() {
-            actual_source_path = parent.to_path_buf();
-        }
-    }
+    let actual_source_path = resolve_skill_source_path(&skill_path);
 
     // 3. Create Symlink
     let actual_source_str = actual_source_path.to_string_lossy().to_string();
@@ -1319,88 +1789,153 @@ pub fn get_sync_records_for_agent(state: State<'_, AppState>, agent_id: String) 
 }
 
 #[tauri::command]
-pub fn update_source_directory_icon(state: State<'_, AppState>, id: String, icon: Option<String>) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    crate::db::update_source_directory_icon(&db, &id, icon)
+pub fn update_source_directory_icon(app: tauri::AppHandle, state: State<'_, AppState>, id: String, icon: Option<String>) -> Result<(), String> {
+    {
+        let db = state.db.lock().unwrap();
+        crate::db::update_source_directory_icon(&db, &id, icon)?;
+    }
+    crate::emit_data_changed(&app, "skills", "mutation");
+    Ok(())
 }
 
 #[tauri::command]
-pub fn update_source_directories_order(state: State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
-    let db = state.db.lock().map_err(|_| "Failed to lock database")?;
-    crate::db::update_source_directories_order(&db, ids)
+pub fn update_source_directories_order(app: tauri::AppHandle, state: State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
+    {
+        let db = state.db.lock().map_err(|_| "Failed to lock database")?;
+        crate::db::update_source_directories_order(&db, ids)?;
+    }
+    crate::emit_data_changed(&app, "skills", "mutation");
+    Ok(())
 }
 
 #[tauri::command]
-pub fn rename_source_directory(state: State<'_, AppState>, id: String, new_label: String) -> Result<(), String> {
-    let db = state.db.lock().map_err(|_| "Failed to lock database")?;
-    crate::db::rename_source_directory(&db, &id, &new_label)
+pub fn rename_source_directory(app: tauri::AppHandle, state: State<'_, AppState>, id: String, new_label: String) -> Result<(), String> {
+    {
+        let db = state.db.lock().map_err(|_| "Failed to lock database")?;
+        crate::db::rename_source_directory(&db, &id, &new_label)?;
+    }
+    crate::emit_data_changed(&app, "skills", "mutation");
+    Ok(())
 }
 
 #[tauri::command]
-pub fn remove_source_directory(state: State<'_, AppState>, id: String, delete_local: bool) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    if let Ok(Some(dir)) = crate::db::get_source_directory_by_id(&db, &id) {
+pub fn remove_source_directory(app: tauri::AppHandle, state: State<'_, AppState>, id: String, delete_local: bool) -> Result<(), String> {
+    let (dir, sync_records) = {
+        let db = state.db.lock().unwrap();
+        let dir = crate::db::get_source_directory_by_id(&db, &id)?
+            .ok_or_else(|| "Directory not found".to_string())?;
         if dir.is_protected && delete_local {
             return Err("This is a protected system folder and cannot be deleted from disk.".to_string());
         }
-        crate::db::remove_source_directory(&db, &id)?;
-        if delete_local && !dir.is_protected {
-            let _ = std::fs::remove_dir_all(&dir.path);
+        let records = if delete_local {
+            crate::db::get_sync_records_for_source_directory(&db, &id).unwrap_or_default()
         } else {
-            remove_folder_icon(&dir.path);
+            Vec::new()
+        };
+        (dir, records)
+    };
+
+    let normalized_path = normalize_folder_path(&dir.path);
+
+    if delete_local && !dir.is_protected {
+        // 彻底删除本地文件夹前，先清理该库技能在各 Agent 目录下生成的软链接，避免残留断链
+        for record in &sync_records {
+            let _ = crate::agent_sync::remove_symlink(&record.synced_path);
         }
-        Ok(())
-    } else {
-        Err("Directory not found".to_string())
+        let p = Path::new(&normalized_path);
+        if p.exists() {
+            std::fs::remove_dir_all(p).map_err(|e| format!("无法删除本地文件夹: {}", e))?;
+        }
     }
+
+    {
+        let db = state.db.lock().unwrap();
+        crate::db::remove_source_directory(&db, &id)?;
+    }
+
+    // 仅从列表移除（保留本地文件夹）时，释放数据库锁后再恢复系统默认文件夹图标
+    if !delete_local {
+        remove_folder_icon(&normalized_path);
+    }
+
+    crate::emit_data_changed(&app, "skills", "mutation");
+
+    Ok(())
 }
 
 #[tauri::command]
-pub fn create_local_skill_library(state: State<'_, AppState>, name: String, path: String) -> Result<String, String> {
-    // 展开 ~ 为用户 home 目录
-    let path = if path.starts_with("~/") {
-        if let Some(home) = dirs::home_dir() {
-            home.join(&path[2..]).to_string_lossy().to_string()
-        } else {
-            path
-        }
-    } else {
-        path
-    };
+pub fn create_local_skill_library(app: tauri::AppHandle, state: State<'_, AppState>, name: String, path: String) -> Result<String, String> {
+    // 归一化路径（展开 ~ 并去除冗余末尾斜杠）
+    let path = normalize_folder_path(&path);
 
-    let db = state.db.lock().unwrap();
     if let Err(e) = std::fs::create_dir_all(&path) {
         return Err(format!("Failed to create directory: {}", e));
     }
-    let id = uuid::Uuid::new_v4().to_string();
-    let added_at = chrono::Utc::now().to_rfc3339();
-    db.execute(
-        "INSERT INTO source_directories (id, path, label, source_type, is_default, icon, sort_order, is_protected, added_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        rusqlite::params![id, path, name, "local", false, Option::<String>::None, 0, false, added_at],
-    ).map_err(|e| e.to_string())?;
 
-    set_folder_icon(&path);
-    
+    // 扫描目录中已有技能（空目录开销极低，且可确保导入已有目录时技能立即出现）
+    let scanned_skills = scanner::scan_directory(Path::new(&path)).unwrap_or_default();
+
+    let id = {
+        let mut db = state.db.lock().unwrap();
+
+        // 若该路径已注册，则复用原记录避免 UNIQUE 冲突
+        let existing_id: Option<String> = db
+            .query_row(
+                "SELECT id FROM source_directories WHERE path = ?1",
+                rusqlite::params![path],
+                |row| row.get(0),
+            )
+            .ok();
+
+        let dir_id = if let Some(eid) = existing_id {
+            eid
+        } else {
+            let new_id = uuid::Uuid::new_v4().to_string();
+            let added_at = chrono::Utc::now().to_rfc3339();
+            db.execute(
+                "INSERT INTO source_directories (id, path, label, source_type, is_default, icon, sort_order, is_protected, added_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                rusqlite::params![new_id, path, name, "local", false, Option::<String>::None, 0, false, added_at],
+            ).map_err(|e| e.to_string())?;
+            new_id
+        };
+
+        if !scanned_skills.is_empty() {
+            let tx = db.transaction().map_err(|e| e.to_string())?;
+            for skill in scanned_skills {
+                let _ = crate::db::insert_skill(&tx, &skill, &dir_id, "local");
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+
+        dir_id
+    };
+
+    ensure_folder_icon(&path);
+    crate::emit_data_changed(&app, "skills", "mutation");
+
     Ok(id)
 }
 
 
 #[tauri::command]
-pub fn merge_skill_libraries(state: State<'_, AppState>, target_id: String, source_path: String, strategy: String) -> Result<String, String> {
-    let db = state.db.lock().unwrap();
-    let target_dir = crate::db::get_source_directory_by_id(&db, &target_id)?
-        .ok_or_else(|| "Target directory not found".to_string())?;
-        
-    let source_path_buf = Path::new(&source_path);
+pub fn merge_skill_libraries(app: tauri::AppHandle, state: State<'_, AppState>, target_id: String, source_path: String, strategy: String) -> Result<String, String> {
+    let normalized_source = normalize_folder_path(&source_path);
+    let target_dir = {
+        let db = state.db.lock().unwrap();
+        crate::db::get_source_directory_by_id(&db, &target_id)?
+            .ok_or_else(|| "Target directory not found".to_string())?
+    };
+
+    let source_path_buf = Path::new(&normalized_source);
     let target_path_buf = Path::new(&target_dir.path);
-    
+
     if !source_path_buf.exists() || !source_path_buf.is_dir() {
         return Err("Source path is invalid".to_string());
     }
-    
+
     let mut has_non_skill_files = false;
     let mut merged_count = 0;
-    
+
     if let Ok(entries) = std::fs::read_dir(&source_path_buf) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1419,22 +1954,37 @@ pub fn merge_skill_libraries(state: State<'_, AppState>, target_id: String, sour
                 merged_count += 1;
             } else {
                 let fname_str = file_name.to_string_lossy();
-                if !fname_str.starts_with('.') {
+                // 忽略点文件以及 SkillHub 自身的文件夹图标元数据（如 macOS Icon\r、Windows desktop.ini）
+                if !fname_str.starts_with('.') && !is_folder_icon_metadata_file(&fname_str) {
                     has_non_skill_files = true;
                 }
             }
         }
     }
-    
+
     if strategy == "move" {
         if has_non_skill_files {
+            crate::emit_data_changed(&app, "skills", "mutation");
             return Ok(format!("Merged {} skills. The source folder was kept because it contains non-skill files.", merged_count));
         } else {
             let _ = std::fs::remove_dir_all(&source_path_buf);
+            // 若源文件夹本身也是已注册的技能库，同步移除其数据库记录，避免残留失效库条目
+            if !source_path_buf.exists() {
+                let db = state.db.lock().unwrap();
+                if let Ok(src_dir_id) = db.query_row::<String, _, _>(
+                    "SELECT id FROM source_directories WHERE path = ?1",
+                    rusqlite::params![normalized_source],
+                    |row| row.get(0),
+                ) {
+                    let _ = crate::db::remove_source_directory(&db, &src_dir_id);
+                }
+            }
+            crate::emit_data_changed(&app, "skills", "mutation");
             return Ok(format!("Merged {} skills and deleted the source folder.", merged_count));
         }
     }
-    
+
+    crate::emit_data_changed(&app, "skills", "mutation");
     Ok(format!("Copied {} skills to the target library.", merged_count))
 }
 
@@ -1782,16 +2332,21 @@ hooks、测试工具等），可在仓库根目录中查找：
 /// 线上收藏技能：不需要本地文件，直接保存 URL
 #[tauri::command]
 pub fn add_online_skill(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     url: String,
     name: String,
     description: String,
     source_dir_id: String,
 ) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    let now = chrono::Utc::now().to_rfc3339();
-    let id = uuid::Uuid::new_v4().to_string();
-    crate::db::add_online_skill(&db, &id, &url, &name, &description, &source_dir_id, &now)
+    {
+        let db = state.db.lock().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let id = uuid::Uuid::new_v4().to_string();
+        crate::db::add_online_skill(&db, &id, &url, &name, &description, &source_dir_id, &now)?;
+    }
+    crate::emit_data_changed(&app, "skills", "mutation");
+    Ok(())
 }
 
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -2320,13 +2875,79 @@ pub async fn validate_and_copy_dropped_folders(
     }
 }
 
+/// 判断文件名是否属于自定义文件夹图标或系统隐藏元数据文件
+fn is_folder_icon_metadata_file(file_name: &str) -> bool {
+    matches!(
+        file_name,
+        "Icon\r"
+            | ".skillhub_icon.ico"
+            | "desktop.ini"
+            | "Desktop.ini"
+            | ".skillhub_icon.png"
+            | ".directory"
+            | ".DS_Store"
+    )
+}
+
 fn normalize_folder_path(folder_path: &str) -> String {
-    if folder_path.starts_with("~/") {
+    let trimmed = folder_path.trim();
+    let expanded = if trimmed == "~" {
+        dirs::home_dir()
+            .map(|h| h.to_string_lossy().to_string())
+            .unwrap_or_else(|| trimmed.to_string())
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
         if let Some(home) = dirs::home_dir() {
-            return home.join(&folder_path[2..]).to_string_lossy().to_string();
+            home.join(rest).to_string_lossy().to_string()
+        } else {
+            trimmed.to_string()
         }
+    } else {
+        trimmed.to_string()
+    };
+
+    // 去除冗余末尾路径分隔符（保留根目录 "/" 或 Windows 盘符根目录如 "C:\\"）
+    let mut s = expanded;
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+        let bytes = s.as_bytes();
+        if s.len() == 3 && bytes[1] == b':' {
+            break;
+        }
+        s.pop();
     }
-    folder_path.to_string()
+    s
+}
+
+/// 检查目标目录是否已经具备 SkillHub 自定义文件夹图标标记
+pub fn has_custom_folder_icon(folder_path: &str) -> bool {
+    let normalized = normalize_folder_path(folder_path);
+    let p = Path::new(&normalized);
+    if !p.is_dir() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        p.join("Icon\r").exists()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        p.join(".skillhub_icon.ico").exists() && p.join("desktop.ini").exists()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        p.join(".skillhub_icon.png").exists() && p.join(".directory").exists()
+    }
+}
+
+/// 幂等设置文件夹图标：若目录已有自定义图标则跳过重复刷新
+pub fn ensure_folder_icon(folder_path: &str) {
+    let normalized = normalize_folder_path(folder_path);
+    if !Path::new(&normalized).is_dir() {
+        return;
+    }
+    if has_custom_folder_icon(&normalized) {
+        return;
+    }
+    set_folder_icon(&normalized);
 }
 
 pub fn set_folder_icon(folder_path: &str) {
@@ -2365,31 +2986,47 @@ pub fn remove_folder_icon(folder_path: &str) {
 
 #[cfg(target_os = "macos")]
 fn set_macos_folder_icon(folder_path: &str) {
+    let p = std::path::Path::new(folder_path);
+    if !p.is_dir() {
+        return;
+    }
     let icon_data = include_bytes!("../../src/assets/folder_icon.png");
     let temp_icon_path = std::env::temp_dir().join("skillhub_folder_icon.png");
-    if std::fs::write(&temp_icon_path, icon_data).is_ok() {
+    let need_write = std::fs::metadata(&temp_icon_path)
+        .map(|m| m.len() != icon_data.len() as u64)
+        .unwrap_or(true);
+    let icon_ready = if need_write {
+        std::fs::write(&temp_icon_path, icon_data).is_ok()
+    } else {
+        true
+    };
+
+    if icon_ready {
         let escaped_folder = folder_path.replace('\\', "\\\\").replace('"', "\\\"");
         let escaped_icon = temp_icon_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped_parent = p
+            .parent()
+            .and_then(|parent| parent.to_str())
+            .map(|s| s.replace('\\', "\\\\").replace('"', "\\\""))
+            .unwrap_or_default();
+        // 仅使用 AppKit NSWorkspace API 设置图标并通知文件系统变化，避免触发 macOS 控制 Finder 的权限弹窗
         let script = format!(r#"
 use framework "AppKit"
-use scripting additions
 on run
     set iconPath to "{icon}"
     set folderPath to "{folder}"
+    set parentPath to "{parent}"
     set workspace to current application's NSWorkspace's sharedWorkspace()
     set img to current application's NSImage's alloc()'s initWithContentsOfFile:iconPath
-    workspace's setIcon:img forFile:folderPath options:0
-    try
-        set theItem to (POSIX file folderPath) as alias
-        tell application "Finder"
-            update theItem
-            try
-                update (container of theItem)
-            end try
-        end tell
-    end try
+    if img is not missing value then
+        workspace's setIcon:img forFile:folderPath options:0
+        workspace's noteFileSystemChanged:folderPath
+        if parentPath is not "" then
+            workspace's noteFileSystemChanged:parentPath
+        end if
+    end if
 end run
-"#, icon = escaped_icon, folder = escaped_folder);
+"#, icon = escaped_icon, folder = escaped_folder, parent = escaped_parent);
 
         let _ = std::process::Command::new("osascript")
             .arg("-e")
@@ -2399,7 +3036,7 @@ end run
         let _ = std::process::Command::new("touch")
             .args(&["-c", folder_path])
             .output();
-        if let Some(parent) = std::path::Path::new(folder_path).parent() {
+        if let Some(parent) = p.parent() {
             if let Some(parent_str) = parent.to_str() {
                 let _ = std::process::Command::new("touch")
                     .args(&["-c", parent_str])
@@ -2411,40 +3048,43 @@ end run
 
 #[cfg(target_os = "macos")]
 fn remove_macos_folder_icon(folder_path: &str) {
+    let p = std::path::Path::new(folder_path);
+    if !p.is_dir() {
+        return;
+    }
     let escaped_folder = folder_path.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped_parent = p
+        .parent()
+        .and_then(|parent| parent.to_str())
+        .map(|s| s.replace('\\', "\\\\").replace('"', "\\\""))
+        .unwrap_or_default();
     let script = format!(r#"
 use framework "AppKit"
-use scripting additions
 on run
     set folderPath to "{folder}"
+    set parentPath to "{parent}"
     set workspace to current application's NSWorkspace's sharedWorkspace()
     workspace's setIcon:(missing value) forFile:folderPath options:0
-    try
-        set theItem to (POSIX file folderPath) as alias
-        tell application "Finder"
-            update theItem
-            try
-                update (container of theItem)
-            end try
-        end tell
-    end try
+    workspace's noteFileSystemChanged:folderPath
+    if parentPath is not "" then
+        workspace's noteFileSystemChanged:parentPath
+    end if
 end run
-"#, folder = escaped_folder);
+"#, folder = escaped_folder, parent = escaped_parent);
 
     let _ = std::process::Command::new("osascript")
         .arg("-e")
         .arg(&script)
         .output();
 
-    // 物理兜底清理：若文件夹下残存 Icon\r 隐藏文件，物理删除
-    let p = std::path::Path::new(folder_path);
+    // 物理兜底清理：仅当 NSWorkspace 清理后仍残存 Icon\r 时，再强制删除并清除 FinderInfo
     let icon_file = p.join("Icon\r");
     if icon_file.exists() {
         let _ = std::fs::remove_file(&icon_file);
+        let _ = std::process::Command::new("xattr")
+            .args(&["-d", "com.apple.FinderInfo", folder_path])
+            .output();
     }
-    let _ = std::process::Command::new("xattr")
-        .args(&["-d", "com.apple.FinderInfo", folder_path])
-        .output();
     let _ = std::process::Command::new("touch")
         .args(&["-c", folder_path])
         .output();
@@ -2639,98 +3279,669 @@ fn remove_linux_folder_icon(folder_path: &str) {
     }
 }
 
-#[tauri::command]
-pub async fn export_database(app: tauri::AppHandle, target_path: String) -> Result<(), String> {
-    use tauri::Manager;
-    use std::fs::File;
-    use zip::write::FileOptions;
-    use zip::ZipWriter;
-    
-    let app_data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let db_path = app_data_dir.join("skillhub.sqlite");
-    
-    if !db_path.exists() {
-        return Err("数据库文件不存在".to_string());
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BackupPreviewInfo {
+    pub app_version: String,
+    pub export_time: String,
+    pub backup_format: u32,
+    pub includes_tokens: bool,
+    pub has_preferences: bool,
+    pub library_count: usize,
+    pub skill_count: usize,
+    pub prompt_count: usize,
+    pub agent_count: usize,
+    pub subscribed_repo_count: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ImportBackupResult {
+    pub preferences_json: Option<String>,
+    pub includes_tokens: bool,
+    pub valid_directory_ids: Vec<String>,
+    pub general_settings: GeneralSettings,
+    pub restored_symlinks: usize,
+}
+
+/// 安全统计指定表的行数（兼容旧版备份中尚未创建的表）
+fn sqlite_table_count(conn: &rusqlite::Connection, table_name: &str) -> usize {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            rusqlite::params![table_name],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if exists == 0 {
+        return 0;
     }
 
-    // 创建 manifest
-    let manifest = serde_json::json!({
-        "export_time": chrono::Utc::now().to_rfc3339(),
-        "app_version": app.package_info().version.to_string(),
-    });
-    
-    let manifest_str = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-    
-    // 执行打包逻辑
-    tauri::async_runtime::spawn_blocking(move || {
-        let file = File::create(&target_path).map_err(|e| e.to_string())?;
-        let mut zip = ZipWriter::new(file);
-        
-        #[allow(deprecated)]
-        let opts = FileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored)
-            .unix_permissions(0o644);
-            
-        // 写入 manifest
-        zip.start_file("manifest.json", opts).map_err(|e| e.to_string())?;
-        use std::io::Write;
-        zip.write_all(manifest_str.as_bytes()).map_err(|e| e.to_string())?;
-        
-        // 写入 sqlite
-        zip.start_file("skillhub.sqlite", opts).map_err(|e| e.to_string())?;
-        let mut db_file = File::open(&db_path).map_err(|e| e.to_string())?;
-        use std::io::Read;
-        let mut buf = Vec::new();
-        db_file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-        zip.write_all(&buf).map_err(|e| e.to_string())?;
-        
-        zip.finish().map_err(|e| e.to_string())?;
-        
-        Ok::<(), String>(())
-    })
-    .await
-    .map_err(|e| format!("线程错误: {}", e))??;
-    
+    // 提示词表若有软删除列 deleted_at，则仅统计未在回收站中的有效提示词
+    if table_name == "prompts" {
+        let has_deleted_at = conn
+            .prepare("PRAGMA table_info(prompts)")
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| row.get::<_, String>(1))
+                    .ok()
+                    .map(|rows| rows.flatten().any(|col| col == "deleted_at"))
+            })
+            .unwrap_or(false);
+        if has_deleted_at {
+            return conn
+                .query_row(
+                    "SELECT COUNT(*) FROM prompts WHERE deleted_at IS NULL",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_or(0) as usize;
+        }
+    }
+
+    let sql = format!("SELECT COUNT(*) FROM {}", table_name);
+    conn.query_row(&sql, [], |row| row.get::<_, i64>(0))
+        .unwrap_or(0) as usize
+}
+
+/// 直接从数据库连接读取通用设置（用于恢复备份后向操作系统与前端同步备份内的真实配置）
+fn read_general_settings_from_conn(conn: &rusqlite::Connection) -> GeneralSettings {
+    let raw_close_action = crate::db::get_setting(conn, "close_action")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "tray".to_string());
+    let close_action = if raw_close_action == "quit" {
+        "quit".to_string()
+    } else {
+        "tray".to_string()
+    };
+
+    let keep_dock_icon = crate::db::get_setting(conn, "keep_dock_icon")
+        .ok()
+        .flatten()
+        .map(|v| v == "true")
+        .unwrap_or(true);
+
+    let autostart = crate::db::get_setting(conn, "autostart")
+        .ok()
+        .flatten()
+        .map(|v| v == "true")
+        .unwrap_or(false);
+
+    let autostart_silent = crate::db::get_setting(conn, "autostart_silent")
+        .ok()
+        .flatten()
+        .map(|v| v == "true")
+        .unwrap_or(true);
+
+    let auto_sync_repos = crate::db::get_setting(conn, "auto_sync_repos")
+        .ok()
+        .flatten()
+        .map(|v| v == "true")
+        .unwrap_or(false);
+
+    GeneralSettings {
+        close_action,
+        keep_dock_icon,
+        autostart,
+        autostart_silent,
+        auto_sync_repos,
+    }
+}
+
+/// 校验证书/数据库完整性（返回 Ok(()) 表示 SQLite 结构完好）
+fn verify_sqlite_integrity(db_file_path: &Path, full_check: bool) -> Result<(), String> {
+    let conn = rusqlite::Connection::open(db_file_path)
+        .map_err(|e| format!("无法打开备份中的 SQLite 数据库: {}", e))?;
+    let pragma = if full_check {
+        "PRAGMA integrity_check;"
+    } else {
+        "PRAGMA quick_check;"
+    };
+    let check_res: String = conn
+        .query_row(pragma, [], |row| row.get(0))
+        .map_err(|e| format!("数据库文件损坏或并非有效的 SQLite 格式: {}", e))?;
+    if check_res.trim().to_lowercase() != "ok" {
+        return Err(format!("备份数据库完整性校验未通过: {}", check_res));
+    }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn import_database(app: tauri::AppHandle, zip_path: String) -> Result<(), String> {
-    use tauri::Manager;
+pub async fn export_database(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    target_path: String,
+    include_tokens: Option<bool>,
+    preferences_json: Option<String>,
+) -> Result<(), String> {
     use std::fs::File;
-    use zip::ZipArchive;
-    
+    use std::io::{Read, Write};
+    use tauri::Manager;
+    use zip::write::FileOptions;
+    use zip::ZipWriter;
+
+    let include_tokens = include_tokens.unwrap_or(false);
     let app_data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let db_path = app_data_dir.join("skillhub.sqlite");
-    
-    // 在子线程解压和校验
-    tauri::async_runtime::spawn_blocking(move || {
-        let file = File::open(&zip_path).map_err(|e| e.to_string())?;
-        let mut archive = ZipArchive::new(file).map_err(|e| format!("无效的 ZIP 文件: {}", e))?;
-        
-        // 校验 manifest
-        let has_manifest = archive.by_name("manifest.json").is_ok();
-        let has_db = archive.by_name("skillhub.sqlite").is_ok();
-        
-        if !has_manifest || !has_db {
-            return Err("压缩包格式不正确，缺少必要文件 (manifest.json 或 skillhub.sqlite)".to_string());
+
+    if !db_path.exists() {
+        return Err("数据库文件不存在".to_string());
+    }
+
+    // 1. 持锁通过 VACUUM INTO 生成事务一致性临时快照，避免并发写入导致脏页
+    let temp_db_path =
+        std::env::temp_dir().join(format!("skillhub_export_{}.sqlite", uuid::Uuid::new_v4()));
+    {
+        let db = state.db.lock().map_err(|e| format!("获取数据库锁失败: {}", e))?;
+        let temp_db_str = temp_db_path.to_string_lossy().to_string();
+        db.execute("VACUUM INTO ?1", rusqlite::params![temp_db_str])
+            .map_err(|e| format!("生成数据库一致性快照失败: {}", e))?;
+    }
+
+    let manifest = serde_json::json!({
+        "backup_format": 2,
+        "export_time": chrono::Utc::now().to_rfc3339(),
+        "app_version": app.package_info().version.to_string(),
+        "includes_tokens": include_tokens,
+    });
+    let manifest_str = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+
+    // 2. 在后台线程清洗临时快照并执行 Deflated 压缩封装
+    let export_res = tauri::async_runtime::spawn_blocking(move || {
+        // 清理在线列表大体积缓存；若用户未勾选包含令牌则一并擦除 host_tokens，并二次 VACUUM 彻底回收游离页字节
+        {
+            let snap_conn =
+                rusqlite::Connection::open(&temp_db_path).map_err(|e| e.to_string())?;
+            let _ = snap_conn.execute("DELETE FROM resource_cache", []);
+            if !include_tokens {
+                let _ = snap_conn.execute("DELETE FROM host_tokens", []);
+            }
+            let _ = snap_conn.execute_batch("VACUUM;");
         }
-        
-        // 触发本地备份
-        crate::db::backup_database(&db_path).map_err(|e| format!("导入前自动备份失败: {}", e))?;
-        
-        // 提取数据库覆盖当前文件
-        let mut db_file = archive.by_name("skillhub.sqlite").map_err(|e| e.to_string())?;
-        let mut target_file = File::create(&db_path).map_err(|e| format!("无法覆盖数据库文件: {}", e))?;
-        use std::io::copy;
-        copy(&mut db_file, &mut target_file).map_err(|e| format!("提取数据库文件失败: {}", e))?;
-        
-        Ok::<(), String>(())
+
+        let target_path_buf = PathBuf::from(&target_path);
+        let temp_zip_path = target_path_buf.with_file_name(format!(
+            ".skillhub_export_{}.zip.tmp",
+            uuid::Uuid::new_v4()
+        ));
+
+        let write_result = (|| -> Result<(), String> {
+            let file = File::create(&temp_zip_path).map_err(|e| e.to_string())?;
+            let mut zip = ZipWriter::new(file);
+
+            #[allow(deprecated)]
+            let opts = FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .unix_permissions(0o644);
+
+            zip.start_file("manifest.json", opts)
+                .map_err(|e| e.to_string())?;
+            zip.write_all(manifest_str.as_bytes())
+                .map_err(|e| e.to_string())?;
+
+            if let Some(prefs) = preferences_json {
+                zip.start_file("preferences.json", opts)
+                    .map_err(|e| e.to_string())?;
+                zip.write_all(prefs.as_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+
+            zip.start_file("skillhub.sqlite", opts)
+                .map_err(|e| e.to_string())?;
+            let mut db_file = File::open(&temp_db_path).map_err(|e| e.to_string())?;
+            let mut buf = Vec::new();
+            db_file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            zip.write_all(&buf).map_err(|e| e.to_string())?;
+
+            zip.finish().map_err(|e| e.to_string())?;
+
+            if std::fs::rename(&temp_zip_path, &target_path_buf).is_err() {
+                std::fs::copy(&temp_zip_path, &target_path_buf).map_err(|e| e.to_string())?;
+                let _ = std::fs::remove_file(&temp_zip_path);
+            }
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&temp_zip_path);
+        let _ = std::fs::remove_file(&temp_db_path);
+        write_result
+    })
+    .await
+    .map_err(|e| format!("线程错误: {}", e))?;
+
+    export_res
+}
+
+/// 预检备份压缩包：校验格式与 SQLite 完整性，并返回摘要统计供前端确认弹窗展示
+#[tauri::command]
+pub async fn inspect_backup_archive(zip_path: String) -> Result<BackupPreviewInfo, String> {
+    use std::fs::File;
+    use std::io::{copy, Read};
+    use zip::ZipArchive;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = File::open(&zip_path).map_err(|e| format!("无法读取备份文件: {}", e))?;
+        let mut archive =
+            ZipArchive::new(file).map_err(|e| format!("无效的 ZIP 备份文件: {}", e))?;
+
+        let manifest_val: serde_json::Value = {
+            let mut mf = archive.by_name("manifest.json").map_err(|_| {
+                "压缩包格式不正确：缺少 manifest.json".to_string()
+            })?;
+            let mut s = String::new();
+            mf.read_to_string(&mut s)
+                .map_err(|e| format!("读取 manifest.json 失败: {}", e))?;
+            serde_json::from_str(&s).map_err(|e| format!("解析 manifest.json 失败: {}", e))?
+        };
+
+        let has_preferences = archive.by_name("preferences.json").is_ok();
+
+        let temp_db_path = std::env::temp_dir()
+            .join(format!("skillhub_inspect_{}.sqlite", uuid::Uuid::new_v4()));
+
+        let inspect_res = (|| -> Result<BackupPreviewInfo, String> {
+            {
+                let mut db_entry = archive.by_name("skillhub.sqlite").map_err(|_| {
+                    "压缩包格式不正确：缺少 skillhub.sqlite".to_string()
+                })?;
+                let mut tmp_out =
+                    File::create(&temp_db_path).map_err(|e| format!("创建临时校验文件失败: {}", e))?;
+                copy(&mut db_entry, &mut tmp_out)
+                    .map_err(|e| format!("解压数据库校验失败: {}", e))?;
+            }
+
+            verify_sqlite_integrity(&temp_db_path, false)?;
+
+            let conn = rusqlite::Connection::open(&temp_db_path).map_err(|e| e.to_string())?;
+            let library_count = sqlite_table_count(&conn, "source_directories");
+            let skill_count = sqlite_table_count(&conn, "skills");
+            let prompt_count = sqlite_table_count(&conn, "prompts");
+            let agent_count = sqlite_table_count(&conn, "agent_configs");
+            let subscribed_repo_count = sqlite_table_count(&conn, "subscribed_repos");
+
+            let backup_format = manifest_val
+                .get("backup_format")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as u32;
+            let includes_tokens = manifest_val
+                .get("includes_tokens")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| sqlite_table_count(&conn, "host_tokens") > 0);
+
+            let app_version = manifest_val
+                .get("app_version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("未知版本")
+                .to_string();
+            let export_time = manifest_val
+                .get("export_time")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            Ok(BackupPreviewInfo {
+                app_version,
+                export_time,
+                backup_format,
+                includes_tokens,
+                has_preferences,
+                library_count,
+                skill_count,
+                prompt_count,
+                agent_count,
+                subscribed_repo_count,
+            })
+        })();
+
+        let _ = std::fs::remove_file(&temp_db_path);
+        inspect_res
+    })
+    .await
+    .map_err(|e| format!("线程错误: {}", e))?
+}
+
+#[tauri::command]
+pub async fn import_database(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    zip_path: String,
+) -> Result<ImportBackupResult, String> {
+    use std::collections::HashSet;
+    use std::fs::File;
+    use std::io::{copy, Read};
+    use tauri::{Emitter, Manager};
+    use tauri_plugin_autostart::ManagerExt;
+    use zip::ZipArchive;
+
+    let app_data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&app_data_dir).map_err(|e| e.to_string())?;
+    let db_path = app_data_dir.join("skillhub.sqlite");
+    let staged_db_path = app_data_dir.join(format!(
+        "skillhub.sqlite.import_{}.tmp",
+        uuid::Uuid::new_v4()
+    ));
+
+    // 阶段 1：无锁解压到同目录临时文件并完成完整 SQLite 校验，绝不提前破坏现网数据库
+    let staged_clone = staged_db_path.clone();
+    let (preferences_json, includes_tokens) = tauri::async_runtime::spawn_blocking(move || {
+        let stage_res = (|| -> Result<(Option<String>, bool), String> {
+            let file = File::open(&zip_path).map_err(|e| format!("无法打开备份包: {}", e))?;
+            let mut archive =
+                ZipArchive::new(file).map_err(|e| format!("无效的 ZIP 文件: {}", e))?;
+
+            let manifest_val: serde_json::Value = {
+                let mut mf = archive.by_name("manifest.json").map_err(|_| {
+                    "压缩包格式不正确，缺少必要文件 (manifest.json)".to_string()
+                })?;
+                let mut s = String::new();
+                mf.read_to_string(&mut s)
+                    .map_err(|e| format!("读取 manifest.json 失败: {}", e))?;
+                serde_json::from_str(&s)
+                    .map_err(|e| format!("解析 manifest.json 失败: {}", e))?
+            };
+
+            let prefs_json = if let Ok(mut pf) = archive.by_name("preferences.json") {
+                let mut s = String::new();
+                pf.read_to_string(&mut s)
+                    .map_err(|e| format!("读取 preferences.json 失败: {}", e))?;
+                Some(s)
+            } else {
+                None
+            };
+
+            {
+                let mut db_entry = archive.by_name("skillhub.sqlite").map_err(|_| {
+                    "压缩包格式不正确，缺少必要文件 (skillhub.sqlite)".to_string()
+                })?;
+                let mut staged_out = File::create(&staged_clone)
+                    .map_err(|e| format!("创建临时恢复数据库失败: {}", e))?;
+                copy(&mut db_entry, &mut staged_out)
+                    .map_err(|e| format!("提取数据库文件失败: {}", e))?;
+            }
+
+            // 完整校验 SQLite 页面结构
+            verify_sqlite_integrity(&staged_clone, true)?;
+
+            let includes_tokens = if let Some(flag) =
+                manifest_val.get("includes_tokens").and_then(|v| v.as_bool())
+            {
+                flag
+            } else {
+                let conn = rusqlite::Connection::open(&staged_clone).map_err(|e| e.to_string())?;
+                sqlite_table_count(&conn, "host_tokens") > 0
+            };
+
+            Ok((prefs_json, includes_tokens))
+        })();
+
+        if stage_res.is_err() {
+            let _ = std::fs::remove_file(&staged_clone);
+        }
+        stage_res
     })
     .await
     .map_err(|e| format!("线程错误: {}", e))??;
-    
-    Ok(())
+
+    // 阶段 2：持锁生成恢复前快照 -> 释放旧文件句柄（兼容 Windows 独占文件锁）-> 原子替换 -> 执行跨版本数据库迁移与连接热重开
+    struct RestoredSyncTarget {
+        skill_id: String,
+        agent_id: String,
+        synced_path: String,
+        skill_local_path: String,
+        skill_name: String,
+        agent_skills_path: String,
+        agent_enabled: bool,
+    }
+
+    let (
+        old_synced_paths,
+        old_dir_paths,
+        new_dir_paths,
+        valid_directory_ids,
+        restored_sync_targets,
+        general_settings,
+    ) = {
+        let mut db_guard = state
+            .db
+            .lock()
+            .map_err(|e| format!("获取数据库锁失败: {}", e))?;
+
+        // 强制创建带精确时间戳的恢复前快照（不受当天日常启动备份跳过影响）
+        let pre_restore_bak = match crate::db::backup_database_before_restore(&*db_guard, &db_path)
+        {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = std::fs::remove_file(&staged_db_path);
+                return Err(format!("导入前自动备份失败: {}", e));
+            }
+        };
+
+        // 记录旧库受管的软链接路径与技能库路径，以便恢复后对齐磁盘状态
+        let mut old_links = Vec::new();
+        if let Ok(mut stmt) = db_guard.prepare("SELECT synced_path FROM sync_records") {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                old_links.extend(rows.flatten());
+            }
+        }
+
+        let mut old_dirs = Vec::new();
+        if let Ok(mut stmt) = db_guard.prepare("SELECT path FROM source_directories") {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                old_dirs.extend(rows.flatten());
+            }
+        }
+
+        // 若该备份包未包含访问令牌，则保留本机现有的 host_tokens，避免在同机恢复无令牌备份时误清空凭证
+        let mut preserved_host_tokens: Vec<(String, String, String)> = Vec::new();
+        if !includes_tokens {
+            if let Ok(mut stmt) =
+                db_guard.prepare("SELECT host, token, updated_at FROM host_tokens")
+            {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                }) {
+                    preserved_host_tokens.extend(rows.flatten());
+                }
+            }
+        }
+
+        // 先将 AppState.db 替换为内存连接，显式关闭原 SQLite 文件描述符（彻底解决 Windows 下文件占用无法覆盖问题）
+        *db_guard = rusqlite::Connection::open_in_memory()
+            .map_err(|e| format!("切换临时内存数据库失败: {}", e))?;
+
+        // 清理可能残留的 journal / wal / shm 附属文件
+        let db_path_str = db_path.to_string_lossy();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = PathBuf::from(format!("{}{}", db_path_str, suffix));
+            let _ = std::fs::remove_file(sidecar);
+        }
+
+        // 原子替换新数据库文件
+        let swap_res = std::fs::rename(&staged_db_path, &db_path).or_else(|_| {
+            std::fs::copy(&staged_db_path, &db_path)?;
+            let _ = std::fs::remove_file(&staged_db_path);
+            Ok::<(), std::io::Error>(())
+        });
+
+        if let Err(swap_err) = swap_res {
+            let _ = std::fs::remove_file(&staged_db_path);
+            let _ = std::fs::copy(&pre_restore_bak, &db_path);
+            if let Ok(reopened) = crate::db::init_db(&db_path) {
+                *db_guard = reopened;
+            }
+            return Err(format!("替换数据库文件失败，已回滚原数据: {}", swap_err));
+        }
+
+        // 重新打开数据库并自动执行全部建表与跨版本迁移（兼容 v0.2.x / v0.3.0 等历史备份）
+        let new_conn = match crate::db::init_db(&db_path) {
+            Ok(conn) => conn,
+            Err(init_err) => {
+                let _ = std::fs::copy(&pre_restore_bak, &db_path);
+                if let Ok(reopened) = crate::db::init_db(&db_path) {
+                    *db_guard = reopened;
+                }
+                return Err(format!(
+                    "恢复数据库初始化或版本迁移失败，已自动回滚: {}",
+                    init_err
+                ));
+            }
+        };
+
+        if !includes_tokens && !preserved_host_tokens.is_empty() {
+            for (host, token, updated_at) in preserved_host_tokens {
+                let _ = new_conn.execute(
+                    "INSERT OR IGNORE INTO host_tokens (host, token, updated_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![host, token, updated_at],
+                );
+            }
+        }
+
+        let mut dir_ids = Vec::new();
+        let mut new_dirs = Vec::new();
+        if let Ok(mut stmt) =
+            new_conn.prepare("SELECT id, path FROM source_directories ORDER BY sort_order ASC")
+        {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for (id, p) in rows.flatten() {
+                    dir_ids.push(id);
+                    new_dirs.push(p);
+                }
+            }
+        }
+
+        let mut sync_targets = Vec::new();
+        if let Ok(mut stmt) = new_conn.prepare(
+            "SELECT sr.skill_id, sr.agent_id, sr.synced_path, s.local_path, s.name, ac.skills_path, ac.is_enabled
+             FROM sync_records sr
+             JOIN skills s ON s.id = sr.skill_id
+             JOIN agent_configs ac ON ac.id = sr.agent_id",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok(RestoredSyncTarget {
+                    skill_id: row.get(0)?,
+                    agent_id: row.get(1)?,
+                    synced_path: row.get(2)?,
+                    skill_local_path: row.get(3)?,
+                    skill_name: row.get(4)?,
+                    agent_skills_path: row.get(5)?,
+                    agent_enabled: row.get::<_, bool>(6).unwrap_or(true),
+                })
+            }) {
+                sync_targets.extend(rows.flatten());
+            }
+        }
+
+        let restored_settings = read_general_settings_from_conn(&new_conn);
+        *db_guard = new_conn;
+
+        (
+            old_links,
+            old_dirs,
+            new_dirs,
+            dir_ids,
+            sync_targets,
+            restored_settings,
+        )
+    };
+
+    // 阶段 3：释放数据库锁后，对齐磁盘软链接、技能库文件夹图标、系统开机自启及多窗口/原生菜单状态
+    let mut active_expanded_links: HashSet<PathBuf> = HashSet::new();
+    let mut updated_sync_paths: Vec<(String, String, String)> = Vec::new();
+    let mut restored_symlinks = 0usize;
+
+    for target in &restored_sync_targets {
+        if target.agent_enabled {
+            let actual_source = resolve_skill_source_path(&target.skill_local_path);
+            let actual_source_str = actual_source.to_string_lossy().to_string();
+            match agent_sync::ensure_symlink_non_destructive(
+                &actual_source_str,
+                &target.agent_skills_path,
+                &target.skill_name,
+            ) {
+                Ok(Some(created_path)) => {
+                    active_expanded_links.insert(agent_sync::expand_tilde(&created_path));
+                    restored_symlinks += 1;
+                    if created_path != target.synced_path {
+                        updated_sync_paths.push((
+                            target.skill_id.clone(),
+                            target.agent_id.clone(),
+                            created_path,
+                        ));
+                    }
+                }
+                _ => {
+                    // 若目标处已是用户真实目录或源技能暂不存在，保留其展开路径避免误删真实目录
+                    active_expanded_links.insert(agent_sync::expand_tilde(&target.synced_path));
+                }
+            }
+        }
+    }
+
+    if !updated_sync_paths.is_empty() {
+        if let Ok(db) = state.db.lock() {
+            for (skill_id, agent_id, new_path) in updated_sync_paths {
+                let _ = db.execute(
+                    "UPDATE sync_records SET synced_path = ?1 WHERE skill_id = ?2 AND agent_id = ?3",
+                    rusqlite::params![new_path, skill_id, agent_id],
+                );
+            }
+        }
+    }
+
+    // 清理恢复前数据库中有、但恢复后不再生效的受管软链接（仅删除符号链接，绝不删除真实目录）
+    for old_link in &old_synced_paths {
+        let expanded = agent_sync::expand_tilde(old_link);
+        if !active_expanded_links.contains(&expanded) {
+            let _ = agent_sync::remove_only_if_symlink(old_link);
+        }
+    }
+
+    // 对齐技能库文件夹专属图标
+    let old_dir_set: HashSet<String> = old_dir_paths
+        .iter()
+        .map(|p| normalize_folder_path(p))
+        .collect();
+    let new_dir_set: HashSet<String> = new_dir_paths
+        .iter()
+        .map(|p| normalize_folder_path(p))
+        .collect();
+
+    for removed_dir in old_dir_set.difference(&new_dir_set) {
+        remove_folder_icon(removed_dir);
+    }
+    for active_dir in &new_dir_set {
+        ensure_folder_icon(active_dir);
+    }
+
+    // 对齐操作系统开机自启状态（确保重启或前端读取 get_general_settings 时与备份一致）
+    let autolaunch = app.autolaunch();
+    if autolaunch.is_enabled().ok() != Some(general_settings.autostart) {
+        if general_settings.autostart {
+            let _ = autolaunch.enable();
+        } else {
+            let _ = autolaunch.disable();
+        }
+    }
+
+    // 对齐后端当前选中工作区与 macOS 顶部原生菜单栏，并向托盘等全部窗口广播刷新
+    if let Ok(mut ws_guard) = state.selected_workspace_id.lock() {
+        *ws_guard = valid_directory_ids.first().cloned();
+    }
+    let _ = crate::menu::update_app_menu(&app);
+    let _ = app.emit("skillhub:backup-restored", ());
+
+    Ok(ImportBackupResult {
+        preferences_json,
+        includes_tokens,
+        valid_directory_ids,
+        general_settings,
+        restored_symlinks,
+    })
 }
 
 #[tauri::command]
@@ -2995,6 +4206,149 @@ pub async fn search_github_repositories(
     }
 
     Err(format!("网络连接失败，请检查网络连接或代理配置 ({})", errors.join("; ")))
+}
+
+#[cfg(test)]
+mod folder_icon_tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_folder_path_cases() {
+        assert_eq!(normalize_folder_path("/tmp/demo/"), "/tmp/demo");
+        assert_eq!(normalize_folder_path("/tmp/demo///"), "/tmp/demo");
+        assert_eq!(normalize_folder_path("/"), "/");
+        assert_eq!(normalize_folder_path("  /tmp/my skills/  "), "/tmp/my skills");
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(
+                normalize_folder_path("~/.cursor/skills/"),
+                home.join(".cursor/skills").to_string_lossy().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_folder_icon_metadata_file() {
+        assert!(is_folder_icon_metadata_file("Icon\r"));
+        assert!(is_folder_icon_metadata_file("desktop.ini"));
+        assert!(is_folder_icon_metadata_file(".skillhub_icon.ico"));
+        assert!(is_folder_icon_metadata_file(".skillhub_icon.png"));
+        assert!(is_folder_icon_metadata_file(".directory"));
+        assert!(is_folder_icon_metadata_file(".DS_Store"));
+        assert!(!is_folder_icon_metadata_file("SKILL.md"));
+        assert!(!is_folder_icon_metadata_file("README.md"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_folder_icon_set_and_remove_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("skillhub_icon_lifecycle_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_string_lossy().to_string();
+
+        assert!(!has_custom_folder_icon(&dir_str));
+
+        // 1. 添加技能库：设置自定义图标
+        ensure_folder_icon(&format!("{}/", dir_str));
+        assert!(dir.join("Icon\r").exists(), "应生成 macOS Icon\\r 文件");
+        assert!(has_custom_folder_icon(&dir_str));
+
+        // 2. 再次 ensure 应为幂等操作（不报错且保持自定义图标）
+        ensure_folder_icon(&dir_str);
+        assert!(has_custom_folder_icon(&dir_str));
+
+        // 3. 从列表删除技能库：清除自定义图标
+        remove_folder_icon(&format!("{}/", dir_str));
+        assert!(!dir.join("Icon\r").exists(), "移除后不应残留 Icon\\r 文件");
+        assert!(!has_custom_folder_icon(&dir_str));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sync_scanned_skills_to_db_incremental_and_preserves_user_meta() {
+        let base = std::env::temp_dir().join(format!("skillhub_disk_sync_{}", uuid::Uuid::new_v4()));
+        let lib_dir = base.join("my_lib");
+        let skill_a_dir = lib_dir.join("skill-a");
+        std::fs::create_dir_all(&skill_a_dir).unwrap();
+        std::fs::write(
+            skill_a_dir.join("SKILL.md"),
+            "---\nname: skill-a\ndescription: First skill\n---\n# Skill A\n",
+        )
+        .unwrap();
+
+        let db_path = base.join("skillhub.sqlite");
+        let mut conn = crate::db::init_db(&db_path).unwrap();
+        let dir_id =
+            crate::db::insert_source_directory(&conn, lib_dir.to_str().unwrap(), "local").unwrap();
+
+        // 1. 首次扫描应识别新增并返回 true
+        let scanned_1 = scanner::scan_directory(&lib_dir).unwrap();
+        assert!(sync_scanned_skills_to_db(&mut conn, &scanned_1, &dir_id, "local").unwrap());
+
+        // 模拟用户在界面手动给 skill-a 打标签并点星标
+        let skill_a_id: String = conn
+            .query_row("SELECT id FROM skills WHERE name = 'skill-a'", [], |r| r.get(0))
+            .unwrap();
+        crate::db::update_skill_tags(&conn, &skill_a_id, Some("工作,PPT")).unwrap();
+        crate::db::toggle_skill_favorite(&conn, &skill_a_id).unwrap();
+
+        // 2. 磁盘无变化时再次同步应跳过写事务并返回 false
+        let scanned_same = scanner::scan_directory(&lib_dir).unwrap();
+        assert!(!sync_scanned_skills_to_db(&mut conn, &scanned_same, &dir_id, "local").unwrap());
+
+        // 3. 模拟用户手动拷贝新技能文件夹 skill-b 进技能库目录
+        let skill_b_dir = lib_dir.join("skill-b");
+        std::fs::create_dir_all(&skill_b_dir).unwrap();
+        std::fs::write(
+            skill_b_dir.join("SKILL.md"),
+            "---\nname: skill-b\ndescription: Manually copied skill\n---\n# Skill B\n",
+        )
+        .unwrap();
+        let scanned_2 = scanner::scan_directory(&lib_dir).unwrap();
+        assert!(sync_scanned_skills_to_db(&mut conn, &scanned_2, &dir_id, "local").unwrap());
+
+        let all_skills = crate::db::get_all_skills(&conn).unwrap();
+        assert_eq!(all_skills.len(), 2);
+        let preserved_a = all_skills.iter().find(|s| s.name == "skill-a").unwrap();
+        assert_eq!(preserved_a.tags.as_deref(), Some("工作,PPT"));
+        assert!(preserved_a.is_favorite);
+
+        // 4. 模拟用户在文件管理器里手动删除 skill-b
+        std::fs::remove_dir_all(&skill_b_dir).unwrap();
+        let scanned_3 = scanner::scan_directory(&lib_dir).unwrap();
+        assert!(sync_scanned_skills_to_db(&mut conn, &scanned_3, &dir_id, "local").unwrap());
+        assert_eq!(crate::db::get_all_skills(&conn).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_compute_libraries_shallow_fingerprint_detects_manual_copy() {
+        let base = std::env::temp_dir().join(format!("skillhub_fp_test_{}", uuid::Uuid::new_v4()));
+        let lib_dir = base.join("my_lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let paths = vec![lib_dir.to_string_lossy().to_string()];
+
+        let fp_initial = compute_libraries_shallow_fingerprint(&paths);
+
+        // 手动拷入一个技能目录后，浅层指纹必须变化
+        let new_skill_dir = lib_dir.join("pasted-skill");
+        std::fs::create_dir_all(&new_skill_dir).unwrap();
+        std::fs::write(
+            new_skill_dir.join("SKILL.md"),
+            "---\nname: pasted-skill\ndescription: demo\n---\n",
+        )
+        .unwrap();
+
+        let fp_after_copy = compute_libraries_shallow_fingerprint(&paths);
+        assert_ne!(fp_initial, fp_after_copy);
+
+        // 重复采样在无变更时必须稳定一致
+        let fp_repeat = compute_libraries_shallow_fingerprint(&paths);
+        assert_eq!(fp_after_copy, fp_repeat);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 

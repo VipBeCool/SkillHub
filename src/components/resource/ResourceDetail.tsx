@@ -253,7 +253,7 @@ export function ResourceDetail({
           <div className="flex gap-2.5 mt-5 pt-4 border-t border-[var(--color-border)]/50">
             {installStatus === 'installed' ? (
               <div className="flex-1 flex items-center gap-2">
-                <div className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg text-[13px] font-semibold bg-emerald-500/10 text-emerald-600 border border-emerald-500/20 select-none">
+                <div className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg text-[13px] font-semibold bg-[var(--color-primary)]/[0.08] text-[var(--color-primary)] border border-[var(--color-primary)]/20 select-none">
                   <Check className="w-4 h-4" /> 已安装
                 </div>
                 <button

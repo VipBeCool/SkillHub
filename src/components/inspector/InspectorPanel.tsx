@@ -4,16 +4,19 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { open } from '@tauri-apps/plugin-dialog';
 import { 
-  Folder, Copy, Link as LinkIcon, Unlink, Globe,
-  FileText, FileCode, Package, ChevronRight, Loader2, PanelRightClose, Plus,
+  Folder, Copy, Globe,
+  FileText, FileCode, Package, ChevronRight, Loader2, PanelRightClose, PanelRightOpen, Plus,
   Layers, RefreshCw, Trash2, Download, FileArchive, Sparkles, X, ExternalLink,
   Tag, SlidersHorizontal, Star
 } from 'lucide-react';
 import { Tooltip } from '../ui/Tooltip';
+import { ExpandableDescription } from './ExpandableDescription';
 import { DynamicIcon } from "../ui/DynamicIcon";
 import { parseIconConfig } from "../../lib/iconTypes";
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { TagSelectorPopover } from '../ui/TagSelectorPopover';
+import { AgentSelectorPopover } from '../ui/AgentSelectorPopover';
+import { AgentBrandIcon } from '../agent/AgentBrandIcon';
 import { isRepoItemStarred } from '../../utils/favoriteStore';
 import {
   parseTags,
@@ -27,6 +30,7 @@ import {
 } from '../../utils/tagStore';
 import { showToast } from '../ui/Toast';
 import { formatTokens } from "../../utils";
+import { getSkillFolderPath } from "../../utils/skillPath";
 import { Skill, GroupedRepo, AgentConfig, SyncRecord, SourceDirectory } from '../../types';
 import type { ResourceItem } from '../../types/resource';
 import registryData from '../../data/resource-registry.json';
@@ -52,6 +56,7 @@ interface InspectorPanelProps {
   onViewInStore?: (resource: ResourceItem) => void;
   onSelectTagFilter?: (tag: string) => void;
   onOpenTagManager?: () => void;
+  onOpenAgentSettings?: () => void;
   openTagPopoverSignal?: number;
   /** 切换仓库（技能包/独立单技能）星标状态 */
   onToggleRepoFavorite?: (repo: GroupedRepo) => void;
@@ -60,6 +65,8 @@ interface InspectorPanelProps {
   /** 技能包星标版本戳，驱动父级状态变更时刷新面板 */
   repoFavoriteVersion?: number;
   isOpen: boolean;
+  /** 是否处于隐藏后的边缘悬停临时滑出态 */
+  isPeek?: boolean;
   onToggle: () => void;
   isDetailView?: boolean;
 }
@@ -94,15 +101,19 @@ export function InspectorPanel({
   onViewInStore,
   onSelectTagFilter,
   onOpenTagManager,
+  onOpenAgentSettings,
   openTagPopoverSignal,
   onToggleRepoFavorite,
   onToggleSkillFavorite,
   isOpen,
+  isPeek = false,
   onToggle,
   isDetailView = false,
 }: InspectorPanelProps) {
   const [syncing, setSyncing] = useState<Record<string, boolean>>({});
-  const [skillSyncRecords, setSkillSyncRecords] = useState<SyncRecord[]>([]);
+  const [optimisticSyncMap, setOptimisticSyncMap] = useState<Record<string, boolean>>({});
+  const [isAgentPopoverOpen, setIsAgentPopoverOpen] = useState(false);
+  const agentAnchorRef = useRef<HTMLButtonElement>(null);
   const [isSkillsExpanded, setIsSkillsExpanded] = useState(false);
 
   // 标签选择器状态（支持单技能、技能包、多选批量）
@@ -115,6 +126,10 @@ export function InspectorPanel({
   useEffect(() => {
     setOptimisticTags({});
   }, [allRepos]);
+
+  useEffect(() => {
+    setOptimisticSyncMap({});
+  }, [syncRecords]);
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -143,6 +158,7 @@ export function InspectorPanel({
   // 选中对象切换时自动收起浮层
   useEffect(() => {
     setIsTagPopoverOpen(false);
+    setIsAgentPopoverOpen(false);
   }, [selectedItemType, selectedRepos, selectedSkills]);
 
   const effectiveRepos = useMemo(() => {
@@ -198,22 +214,17 @@ export function InspectorPanel({
     return null;
   }, [selectedItemType, selectedSkills, selectedRepos]);
 
-  // 当选中唯一技能时，加载该技能的同步记录与容量统计
+  // 当选中唯一技能时，加载该技能的容量统计（同步状态直接以全局 syncRecords + 乐观状态作为单一事实来源）
   useEffect(() => {
     if (activeSingleSkill) {
       if (activeSingleSkill.source_type === 'online') {
-        setSkillSyncRecords([]);
         setSkillCapacity(null);
       } else {
-        invoke<SyncRecord[]>('get_sync_records_for_skill', { skillId: activeSingleSkill.id })
-          .then(setSkillSyncRecords)
-          .catch(console.error);
         invoke<SkillCapacity>('get_skill_token_count', { skillId: activeSingleSkill.id })
           .then(setSkillCapacity)
           .catch(() => setSkillCapacity(null));
       }
     } else {
-      setSkillSyncRecords([]);
       setSkillCapacity(null);
     }
   }, [activeSingleSkill?.id]);
@@ -324,60 +335,65 @@ export function InspectorPanel({
     }
   };
 
-  // 同步/取消同步
-  const handleToggleSync = async (agentId: string, skillId: string, isSynced: boolean) => {
-    setSyncing(prev => ({ ...prev, [agentId]: true }));
-    try {
-      if (isSynced) {
-        await invoke('unsync_skill', { skillId, agentId });
-      } else {
-        await invoke('sync_skill', { skillId, agentId });
-      }
-      // 刷新同步记录
-      if (selectedSkills.length === 1) {
-        const records = await invoke<SyncRecord[]>('get_sync_records_for_skill', { skillId: selectedSkills[0].id });
-        setSkillSyncRecords(records);
-      }
-      onRefreshData();
-    } catch (e) {
-      console.error(e);
-      showToast(`操作失败: ${e}`, 'error');
-    } finally {
-      setSyncing(prev => ({ ...prev, [agentId]: false }));
+  // 统一判断技能对指定 Agent 的同步状态（乐观覆盖优先，其余以全局 syncRecords 为准）
+  const isSkillSynced = (skillId: string, agentId: string): boolean => {
+    const key = `${skillId}:${agentId}`;
+    if (optimisticSyncMap[key] !== undefined) {
+      return optimisticSyncMap[key];
     }
+    return syncRecords.some(r => r.skill_id === skillId && r.agent_id === agentId);
   };
 
-  // 同步或取消同步整个仓库到 Agent
-  const handleSyncRepoToAgent = async (agentId: string, repo: GroupedRepo) => {
-    setSyncing(prev => ({ ...prev, [`repo_${agentId}`]: true }));
-    try {
-      // 检查当前同步状态
-      const syncedCount = repo.skills.filter(s => 
-        syncRecords.some(r => r.skill_id === s.id && r.agent_id === agentId)
-      ).length;
+  // 统一切换单技能或技能包对目标 Agent 的同步状态
+  const handleToggleSkillsSync = async (
+    agentId: string,
+    targetSkills: Skill[],
+    shouldSync: boolean,
+    targetLabel?: string
+  ) => {
+    if (targetSkills.length === 0) return;
+    const toProcess = targetSkills.filter(s => {
+      const current = isSkillSynced(s.id, agentId);
+      return shouldSync ? !current : current;
+    });
+    if (toProcess.length === 0) return;
 
-      if (syncedCount > 0) {
-        // 只要有任何同步记录，就全取消
-        for (const skill of repo.skills) {
-          await invoke('unsync_skill', { skillId: skill.id, agentId });
-        }
-        showToast(`已取消 "${repo.name}" 的所有同步`);
-      } else {
-        // 完全没有同步时，全部同步
-        for (const skill of repo.skills) {
-          const isAlreadySynced = syncRecords.some(r => r.skill_id === skill.id && r.agent_id === agentId);
-          if (!isAlreadySynced) {
-            await invoke('sync_skill', { skillId: skill.id, agentId });
-          }
-        }
-        showToast(`已将 "${repo.name}" 的技能同步至目标 Agent`);
+    setSyncing(prev => ({ ...prev, [agentId]: true }));
+    setOptimisticSyncMap(prev => {
+      const next = { ...prev };
+      for (const s of toProcess) {
+        next[`${s.id}:${agentId}`] = shouldSync;
+      }
+      return next;
+    });
+
+    try {
+      for (const s of toProcess) {
+        await invoke(shouldSync ? 'sync_skill' : 'unsync_skill', { skillId: s.id, agentId });
+      }
+      if (targetSkills.length > 1 && targetLabel) {
+        showToast(
+          shouldSync
+            ? `已将 "${targetLabel}" 的技能同步至目标 Agent`
+            : `已取消 "${targetLabel}" 在该 Agent 上的同步`,
+          'success'
+        );
       }
       onRefreshData();
     } catch (e) {
       console.error(e);
+      // 发生异常时回滚本次乐观覆盖并从后端重拉真实状态
+      setOptimisticSyncMap(prev => {
+        const next = { ...prev };
+        for (const s of toProcess) {
+          delete next[`${s.id}:${agentId}`];
+        }
+        return next;
+      });
       showToast(`操作失败: ${e}`, 'error');
+      onRefreshData();
     } finally {
-      setSyncing(prev => ({ ...prev, [`repo_${agentId}`]: false }));
+      setSyncing(prev => ({ ...prev, [agentId]: false }));
     }
   };
 
@@ -509,12 +525,14 @@ export function InspectorPanel({
   // 收起按钮
 
   const toggleButton = (
-    <Tooltip content="收起检查器 (⌘/)">
+    <Tooltip content={isPeek ? "锁定打开检查器 (⌘/)" : "收起检查器 (⌘/)"} side="bottom">
       <button
+        type="button"
+        aria-label={isPeek ? "锁定打开检查器" : "收起检查器"}
         onClick={onToggle}
-        className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.06] transition-colors"
+        className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.06] transition-colors cursor-pointer"
       >
-        <PanelRightClose className="w-4 h-4" />
+        {isPeek ? <PanelRightOpen className="w-4 h-4" /> : <PanelRightClose className="w-4 h-4" />}
       </button>
     </Tooltip>
   );
@@ -560,7 +578,7 @@ export function InspectorPanel({
               <button
                 type="button"
                 onClick={onOpenTagManager}
-                className="p-0.5 rounded text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors"
+                className="p-0.5 -mr-1 rounded text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer"
               >
                 <SlidersHorizontal className="w-3 h-3" />
               </button>
@@ -681,6 +699,179 @@ export function InspectorPanel({
     });
   };
 
+  // 共用 Agent 同步区块（方案 B：已同步品牌胶囊 + hover × 快速取消 + 虚线 [+] 多选浮层）
+  const renderAgentSyncSection = (targetSkills: Skill[], targetLabel?: string) => {
+    if (targetSkills.length === 0) return null;
+
+    const total = targetSkills.length;
+    const getSyncedCount = (agentId: string) =>
+      targetSkills.filter(s => isSkillSynced(s.id, agentId)).length;
+
+    const fullSyncedAgents: AgentConfig[] = [];
+    const partialSyncedAgents: { agent: AgentConfig; count: number }[] = [];
+
+    for (const agent of agents) {
+      const count = getSyncedCount(agent.id);
+      if (count >= total) {
+        fullSyncedAgents.push(agent);
+      } else if (count > 0) {
+        partialSyncedAgents.push({ agent, count });
+      }
+    }
+
+    const activeSyncedTotal = fullSyncedAgents.length + partialSyncedAgents.length;
+
+    return (
+      <div className="mb-4">
+        <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center gap-1.5">
+            <h4 className="text-[11px] font-semibold text-[var(--color-muted)] tracking-wider">
+              同步至 Agent
+            </h4>
+            {agents.length > 0 && activeSyncedTotal > 0 && (
+              <span className="text-[10px] text-[var(--color-muted)]/80 tabular-nums">
+                ({activeSyncedTotal}/{agents.length})
+              </span>
+            )}
+          </div>
+          {onOpenAgentSettings && (
+            <Tooltip content="管理 Agent 配置" side="left">
+              <button
+                type="button"
+                onClick={onOpenAgentSettings}
+                className="p-0.5 -mr-1 rounded text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3 h-3" />
+              </button>
+            </Tooltip>
+          )}
+        </div>
+
+        {agents.length === 0 ? (
+          <button
+            type="button"
+            onClick={() => onOpenAgentSettings?.()}
+            className="w-full py-1.5 px-3 rounded-md border border-transparent bg-black/5 hover:bg-black/10 text-[12px] text-[var(--color-muted)] hover:text-[var(--foreground)] flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>配置 AI Agent</span>
+          </button>
+        ) : activeSyncedTotal === 0 ? (
+          <button
+            ref={agentAnchorRef}
+            type="button"
+            onClick={() => setIsAgentPopoverOpen(prev => !prev)}
+            className={`w-full py-1.5 px-3 rounded-md border text-[12px] flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+              isAgentPopoverOpen
+                ? 'bg-[var(--color-primary)]/5 border-[var(--color-primary)]/40 text-[var(--color-primary)] font-medium'
+                : 'bg-black/5 hover:bg-black/10 border-transparent text-[var(--color-muted)] hover:text-[var(--foreground)]'
+            }`}
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>选择同步 Agent</span>
+          </button>
+        ) : (
+          <div className="flex flex-wrap gap-1.5 items-center">
+            {fullSyncedAgents.map(agent => {
+              const isBusy = !!syncing[agent.id];
+              return (
+                <span
+                  key={agent.id}
+                  className="group/agent h-[26px] inline-flex items-center gap-1.5 text-[11.5px] pl-1.5 pr-2 rounded-md bg-[var(--color-primary)]/[0.08] text-[var(--foreground)]/75 font-medium border border-[var(--color-primary)]/15 box-border transition-all duration-150"
+                >
+                  {isBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--color-primary)] shrink-0" />
+                  ) : (
+                    <AgentBrandIcon agent={agent} size={14} className="shrink-0" />
+                  )}
+                  <span className="truncate max-w-[110px]">{agent.display_name}</span>
+                  <Tooltip content={`取消同步 ${agent.display_name}`}>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      aria-label={`取消同步 ${agent.display_name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleSkillsSync(agent.id, targetSkills, false, targetLabel);
+                      }}
+                      className="w-0 opacity-0 group-hover/agent:w-3.5 group-hover/agent:opacity-100 overflow-hidden inline-flex items-center justify-center text-[var(--color-muted)] hover:text-red-500 transition-all duration-150 cursor-pointer disabled:pointer-events-none"
+                    >
+                      <X className="w-3 h-3 shrink-0" />
+                    </button>
+                  </Tooltip>
+                </span>
+              );
+            })}
+
+            {partialSyncedAgents.map(({ agent, count }) => {
+              const isBusy = !!syncing[agent.id];
+              return (
+                <Tooltip
+                  key={agent.id}
+                  content={`部分包含 (${count}/${total})，点击 + 面板可全部同步，或点击 × 取消同步`}
+                >
+                  <span className="group/agent h-[26px] inline-flex items-center gap-1.5 text-[11.5px] pl-1.5 pr-2 rounded-md bg-amber-500/10 text-amber-800 font-medium border border-dashed border-amber-500/35 box-border transition-all duration-150">
+                    {isBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600 shrink-0" />
+                    ) : (
+                      <AgentBrandIcon agent={agent} size={14} className="shrink-0" />
+                    )}
+                    <span className="truncate max-w-[92px]">{agent.display_name}</span>
+                    <span className="text-[9.5px] opacity-75 tabular-nums shrink-0">
+                      {count}/{total}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      aria-label={`取消同步 ${agent.display_name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleSkillsSync(agent.id, targetSkills, false, targetLabel);
+                      }}
+                      className="w-0 opacity-0 group-hover/agent:w-3.5 group-hover/agent:opacity-100 overflow-hidden inline-flex items-center justify-center text-amber-700 hover:text-red-500 transition-all duration-150 cursor-pointer disabled:pointer-events-none"
+                    >
+                      <X className="w-3 h-3 shrink-0" />
+                    </button>
+                  </span>
+                </Tooltip>
+              );
+            })}
+
+            <Tooltip content="添加或取消同步 Agent">
+              <button
+                ref={agentAnchorRef}
+                type="button"
+                aria-label="添加或取消同步 Agent"
+                onClick={() => setIsAgentPopoverOpen(prev => !prev)}
+                className={`h-[26px] w-[26px] inline-flex items-center justify-center rounded-md border border-dashed box-border shrink-0 transition-all cursor-pointer ${
+                  isAgentPopoverOpen
+                    ? 'border-[var(--color-primary)] text-[var(--color-primary)] bg-[var(--color-primary)]/10 font-medium'
+                    : 'border-[var(--color-border)] text-[var(--color-muted)] hover:border-[var(--color-primary)] hover:text-[var(--color-primary)] hover:bg-[var(--color-primary)]/5'
+                }`}
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </Tooltip>
+          </div>
+        )}
+
+        <AgentSelectorPopover
+          isOpen={isAgentPopoverOpen}
+          anchorEl={agentAnchorRef.current}
+          agents={agents}
+          totalSkills={total}
+          getSyncedCount={getSyncedCount}
+          isAgentBusy={(agentId) => !!syncing[agentId]}
+          onToggleAgent={(agentId, shouldSync) =>
+            handleToggleSkillsSync(agentId, targetSkills, shouldSync, targetLabel)
+          }
+          onClose={() => setIsAgentPopoverOpen(false)}
+          onOpenAgentSettings={onOpenAgentSettings}
+        />
+      </div>
+    );
+  };
+
   // 渲染一级卡片（技能包或独立单技能）的标签区：技能包打在包自身，并在包详情检查器下方附带只读子技能标签汇总
   const renderRepoTagSection = (targetRepos: GroupedRepo[], title: string = '标签') => {
     const tagCountMap = new Map<string, number>();
@@ -754,7 +945,7 @@ export function InspectorPanel({
 
     return (
       <div 
-        className="w-64 border-l border-[var(--color-border)] bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container"
+        className="w-full bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container"
       >
         {/* 头部 */}
         <div 
@@ -866,7 +1057,7 @@ export function InspectorPanel({
                     <button
                       type="button"
                       onClick={onOpenTagManager}
-                      className="p-0.5 rounded text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors"
+                      className="p-0.5 -mr-1 rounded text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer"
                     >
                       <SlidersHorizontal className="w-3 h-3" />
                     </button>
@@ -902,7 +1093,7 @@ export function InspectorPanel({
   // ========== 多选模式 (仓库) ==========
   if (selectedItemType === 'repo' && selectedRepos.length > 1) {
     return (
-      <div className="w-64 border-l border-[var(--color-border)] bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container">
+      <div className="w-full bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container">
         <div 
           data-tauri-drag-region
           onPointerDown={(e) => { if (e.target === e.currentTarget) getCurrentWindow().startDragging(); }}
@@ -1037,13 +1228,12 @@ export function InspectorPanel({
                 <span>~{formatTokens(skillCapacity.token_count)} Tokens</span>
               </div>
               <div className="text-[10px] opacity-70 mt-1 italic leading-relaxed">
-                * 仅统计当前目录及子目录下的文本实体<br />
-                * 无关依赖已自动过滤 (如 node_modules 等)
+                * 仅统计当前目录及子目录下的文本实体
               </div>
             </div>
           }
         >
-          <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-black/[0.03] border border-black/[0.04] text-[11px] text-[var(--color-muted)] cursor-default select-none hover:bg-black/[0.05] transition-colors">
+          <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5 px-2.5 py-1.5 rounded-lg bg-black/[0.03] border border-black/[0.04] text-[10.5px] text-[var(--color-muted)] cursor-default select-none hover:bg-black/[0.05] transition-colors">
             <span className="flex items-center gap-0.5">
               <span className="font-medium text-[var(--foreground)]">{skillCapacity.file_count}</span>
               <span>文件</span>
@@ -1081,9 +1271,9 @@ export function InspectorPanel({
     if (isSingleSkillRepo && singleSkill) {
       return (
         <div 
-          className="w-64 border-l border-[var(--color-border)] bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container"
+          className="w-full bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container"
         >
-          {/* 头部 */}
+          {/* 头部工具栏：将星标与刷新操作收纳至顶栏右侧，为下方技能标题与作者释放 100% 展示宽度 */}
           <div 
             data-tauri-drag-region
             onPointerDown={(e) => { if (e.target === e.currentTarget) getCurrentWindow().startDragging(); }}
@@ -1092,91 +1282,109 @@ export function InspectorPanel({
             style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}
           >
             <span className="text-[11px] font-semibold text-[var(--color-muted)] uppercase tracking-wider"></span>
-            {toggleButton}
+            <div
+              className="flex items-center gap-1"
+              style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+            >
+              {onToggleRepoFavorite && (
+                <Tooltip content={singleSkill.is_favorite ? "取消星标" : "星标"} side="bottom">
+                  <button
+                    type="button"
+                    aria-label={singleSkill.is_favorite ? "取消星标" : "星标"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleRepoFavorite(selectedRepo);
+                    }}
+                    className={`p-1.5 rounded-md transition-all active:scale-90 shrink-0 cursor-pointer ${
+                      singleSkill.is_favorite
+                        ? 'text-amber-500 hover:bg-black/[0.06]'
+                        : 'text-[var(--color-muted)] hover:text-amber-500 hover:bg-black/[0.06]'
+                    }`}
+                  >
+                    <Star className={`w-4 h-4 ${singleSkill.is_favorite ? 'text-amber-500' : ''}`} />
+                  </button>
+                </Tooltip>
+              )}
+              {!isOnline && (
+                <Tooltip content={isGithub ? "拉取更新" : "重新扫描目录"} side="bottom">
+                  <button
+                    type="button"
+                    aria-label={isGithub ? "拉取更新" : "重新扫描目录"}
+                    onClick={(e) => {
+                      if (onUpdateRepos) {
+                        onUpdateRepos(e, [selectedRepo]);
+                      } else {
+                        invoke('rescan_directory', { path: selectedRepo.source_dir_id || selectedRepo.path })
+                          .then(() => {
+                            onRefreshData();
+                            showToast('已刷新技能信息');
+                          })
+                          .catch(console.error);
+                      }
+                    }}
+                    className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.06] transition-colors shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                  </button>
+                </Tooltip>
+              )}
+              {isOnline && onlineUrl && (
+                <Tooltip content="在浏览器中打开" side="bottom">
+                  <button
+                    type="button"
+                    aria-label="在浏览器中打开"
+                    onClick={() => openUrl(onlineUrl).catch(console.error)}
+                    className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-emerald-600 hover:bg-emerald-500/10 transition-colors shrink-0 cursor-pointer"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                  </button>
+                </Tooltip>
+              )}
+              {(onToggleRepoFavorite || !isOnline || (isOnline && onlineUrl)) && (
+                <span className="w-px h-3.5 bg-black/[0.08] mx-0.5 shrink-0" />
+              )}
+              {toggleButton}
+            </div>
           </div>
 
           <div className="flex-1 overflow-y-auto p-4 inspector-scroll-area">
-            {/* 技能标题、来源与更新按钮 */}
+            {/* 技能标题与来源（独享全宽，不再被操作按钮挤压） */}
             <div className="mb-4">
-              <div className="flex items-center space-x-2.5 mb-2">
-                <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+              <div className="flex items-start space-x-2.5 mb-2.5">
+                <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
                   isOnline ? 'bg-emerald-500/10 text-emerald-600' :
                   isGithub ? 'bg-[#0066FF]/10 text-[#0066FF]' : 'bg-[#86868B]/10 text-[#86868B]'
                 }`}>
                   {isOnline ? <Globe size={16} /> : <FileCode className="w-4.5 h-4.5" />}
                 </div>
                 <div className="min-w-0 flex-1">
-                  <h3 className="text-[14px] font-semibold text-[var(--foreground)] line-clamp-2 leading-snug">{singleSkill.name}</h3>
-                  <span className={`text-[10px] font-medium uppercase tracking-wider ${
-                    isOnline ? 'text-emerald-600' : isGithub ? 'text-[#0066FF]' : 'text-[#86868B]'
-                  }`}>
-                    {isOnline ? '线上收藏' : isGithub ? 'GITHUB' : '本地技能'}
+                  <Tooltip content={singleSkill.name}>
+                    <h3 className="text-[14px] font-semibold text-[var(--foreground)] line-clamp-2 break-words leading-snug cursor-default">
+                      {singleSkill.name}
+                    </h3>
+                  </Tooltip>
+                  <div className="flex items-center gap-1.5 min-w-0 mt-0.5">
+                    <span className={`text-[10px] font-medium uppercase tracking-wider shrink-0 ${
+                      isOnline ? 'text-emerald-600' : isGithub ? 'text-[#0066FF]' : 'text-[#86868B]'
+                    }`}>
+                      {isOnline ? '线上收藏' : isGithub ? 'GITHUB' : '本地技能'}
+                    </span>
                     {selectedRepo.author && (
-                      <span className="ml-1 text-[var(--color-muted)]">@{selectedRepo.author}</span>
+                      <Tooltip content={`@${selectedRepo.author}`}>
+                        <span className="text-[10.5px] font-medium text-[var(--color-muted)] truncate min-w-0 cursor-default">
+                          @{selectedRepo.author}
+                        </span>
+                      </Tooltip>
                     )}
-                  </span>
+                  </div>
                 </div>
-                {onToggleRepoFavorite && (
-                  <Tooltip content={singleSkill.is_favorite ? "取消星标" : "星标"}>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleRepoFavorite(selectedRepo);
-                      }}
-                      className={`p-1.5 rounded-lg transition-all active:scale-90 shrink-0 border cursor-pointer ${
-                        singleSkill.is_favorite
-                          ? 'text-amber-500 bg-amber-50 border-amber-200/80 hover:bg-amber-100/80'
-                          : 'text-[var(--color-muted)] hover:text-amber-500 hover:bg-amber-50/70 border-black/5'
-                      }`}
-                    >
-                      <Star className={`w-4 h-4 ${singleSkill.is_favorite ? 'fill-amber-500 text-amber-500' : ''}`} />
-                    </button>
-                  </Tooltip>
-                )}
-                {!isOnline && (
-                  <Tooltip content={isGithub ? "拉取更新" : "重新扫描目录"}>
-                    <button
-                      onClick={(e) => {
-                        if (onUpdateRepos) {
-                          onUpdateRepos(e, [selectedRepo]);
-                        } else {
-                          invoke('rescan_directory', { path: selectedRepo.source_dir_id || selectedRepo.path })
-                            .then(() => {
-                              onRefreshData();
-                              showToast('已刷新技能信息');
-                            })
-                            .catch(console.error);
-                        }
-                      }}
-                      className="p-1.5 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors shrink-0 border border-black/5"
-                    >
-                      <RefreshCw className="w-4 h-4" />
-                    </button>
-                  </Tooltip>
-                )}
-                {isOnline && onlineUrl && (
-                  <Tooltip content="在浏览器中打开">
-                    <button
-                      onClick={() => openUrl(onlineUrl).catch(console.error)}
-                      className="p-1.5 rounded-lg text-[var(--color-muted)] hover:text-emerald-600 hover:bg-emerald-500/10 transition-colors shrink-0 border border-black/5"
-                    >
-                      <ExternalLink className="w-4 h-4" />
-                    </button>
-                  </Tooltip>
-                )}
               </div>
 
               {singleSkill.description && (
-                <p 
-                  className="text-[12px] text-[var(--color-muted)] leading-relaxed max-h-[64px] overflow-hidden"
-                  style={{
-                    WebkitMaskImage: 'linear-gradient(to bottom, black calc(100% - 20px), transparent 100%)',
-                    maskImage: 'linear-gradient(to bottom, black calc(100% - 20px), transparent 100%)'
-                  }}
-                >
-                  {singleSkill.description}
-                </p>
+                <ExpandableDescription
+                  text={singleSkill.description}
+                  resetKey={singleSkill.id}
+                />
               )}
             </div>
 
@@ -1185,7 +1393,7 @@ export function InspectorPanel({
               {isOnline && onlineUrl ? (
                 <button
                   onClick={() => openUrl(onlineUrl).catch(console.error)}
-                  className="flex items-center justify-center space-x-1.5 px-3 py-2 bg-black/[0.04] hover:bg-black/[0.07] rounded-lg text-[12px] font-medium text-[var(--foreground)] transition-colors"
+                  className="flex items-center justify-center space-x-1 px-2 py-2 bg-black/[0.04] hover:bg-black/[0.07] rounded-lg text-[12px] font-medium text-[var(--foreground)] transition-colors whitespace-nowrap"
                 >
                   <Globe className="w-3.5 h-3.5" />
                   <span>打开网页</span>
@@ -1193,7 +1401,7 @@ export function InspectorPanel({
               ) : !isDetailView ? (
                 <button
                   onClick={() => onOpenDrawer(singleSkill)}
-                  className="flex items-center justify-center space-x-1.5 px-3 py-2 bg-black/[0.04] hover:bg-black/[0.07] rounded-lg text-[12px] font-medium text-[var(--foreground)] transition-colors"
+                  className="flex items-center justify-center space-x-1 px-2 py-2 bg-black/[0.04] hover:bg-black/[0.07] rounded-lg text-[12px] font-medium text-[var(--foreground)] transition-colors whitespace-nowrap"
                 >
                   <FileText className="w-3.5 h-3.5" />
                   <span>查看文档</span>
@@ -1201,7 +1409,7 @@ export function InspectorPanel({
               ) : null}
               <button
                 onClick={() => onGeneratePrompt(singleSkill)}
-                className="flex items-center justify-center space-x-1.5 px-3 py-2 bg-[var(--color-primary)]/10 hover:bg-[var(--color-primary)]/20 text-[var(--color-primary)] rounded-lg text-[12px] font-medium transition-colors"
+                className="flex items-center justify-center space-x-1 px-2 py-2 bg-[var(--color-primary)]/10 hover:bg-[var(--color-primary)]/20 text-[var(--color-primary)] rounded-lg text-[12px] font-medium transition-colors whitespace-nowrap"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>引用提示词</span>
@@ -1218,7 +1426,9 @@ export function InspectorPanel({
                   <Tooltip content={isOnline ? "复制链接" : "复制路径"}>
                     <button
                       onClick={() => {
-                        navigator.clipboard.writeText(isOnline && onlineUrl ? onlineUrl : singleSkill.local_path);
+                        navigator.clipboard.writeText(
+                          isOnline && onlineUrl ? onlineUrl : getSkillFolderPath(singleSkill, selectedRepo.path)
+                        );
                         showToast(isOnline ? '链接已复制' : '路径已复制');
                         invoke('increment_skill_use_count', { id: singleSkill.id }).catch(() => {});
                       }}
@@ -1284,61 +1494,33 @@ export function InspectorPanel({
                 >
                   {onlineUrl}
                 </button>
-              ) : (
-                <Tooltip content={singleSkill.local_path} side="bottom">
-                  <p 
-                    onDoubleClick={() => {
-                      navigator.clipboard.writeText(singleSkill.local_path);
-                      showToast('路径已复制');
-                      invoke('increment_skill_use_count', { id: singleSkill.id }).catch(() => {});
-                    }}
-                    className="text-[11px] text-[var(--color-muted)] truncate w-full bg-black/[0.03] border border-black/[0.04] px-2 py-1.5 rounded cursor-default select-none"
-                  >
-                    {singleSkill.local_path}
-                  </p>
-                </Tooltip>
-              )}
+              ) : (() => {
+                const folderPath = getSkillFolderPath(singleSkill, selectedRepo.path);
+                return (
+                  <Tooltip content={folderPath} side="bottom">
+                    <p
+                      onDoubleClick={() => {
+                        navigator.clipboard.writeText(folderPath);
+                        showToast('路径已复制');
+                        invoke('increment_skill_use_count', { id: singleSkill.id }).catch(() => {});
+                      }}
+                      className="text-[11px] text-[var(--color-muted)] truncate w-full bg-black/[0.03] border border-black/[0.04] px-2 py-1.5 rounded cursor-default select-none"
+                    >
+                      {folderPath}
+                    </p>
+                  </Tooltip>
+                );
+              })()}
             </div>
 
             {/* 上下文占用（非线上技能展示） */}
             {!isOnline && renderCapacitySection()}
 
-            {/* 同步至 AI Agent（非线上技能展示） */}
-            {!isOnline && agents.length > 0 && (
-              <div className="mb-4">
-                <h4 className="text-[11px] font-semibold text-[var(--color-muted)] uppercase tracking-wider mb-2">同步至 AI Agent</h4>
-                <div className="space-y-1.5">
-                  {agents.map(agent => {
-                    const isSynced = skillSyncRecords.some(r => r.agent_id === agent.id);
-                    const isBusy = syncing[agent.id];
-                    return (
-                      <button
-                        key={agent.id}
-                        disabled={isBusy}
-                        onClick={() => handleToggleSync(agent.id, singleSkill.id, isSynced)}
-                        className={`w-full flex items-center px-2.5 py-2 rounded-lg border text-[12px] font-medium transition-all ${
-                          isSynced
-                            ? 'bg-green-50 border-green-200 text-green-700 hover:bg-green-100'
-                            : 'bg-transparent border-[var(--color-border)] text-[var(--color-muted)] hover:bg-black/5'
-                        } disabled:opacity-50`}
-                      >
-                        {isBusy ? (
-                          <Loader2 className="w-3.5 h-3.5 mr-2 animate-spin" />
-                        ) : isSynced ? (
-                          <LinkIcon className="w-3.5 h-3.5 mr-2" />
-                        ) : (
-                          <Unlink className="w-3.5 h-3.5 mr-2" />
-                        )}
-                        <span>{agent.display_name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
             {/* 标签 */}
             {renderTagSection([singleSkill])}
+
+            {/* 同步至 AI Agent（非线上技能展示） */}
+            {!isOnline && renderAgentSyncSection([singleSkill], singleSkill.name)}
 
             {/* 信息 */}
             <div>
@@ -1427,9 +1609,9 @@ export function InspectorPanel({
 
     return (
       <div 
-        className="w-64 border-l border-[var(--color-border)] bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container"
+        className="w-full bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container"
       >
-        {/* 头部 */}
+        {/* 头部工具栏：将星标与更新操作收纳至顶栏右侧，为技能包标题与作者释放完整宽度 */}
         <div 
           data-tauri-drag-region
           onPointerDown={(e) => { if (e.target === e.currentTarget) getCurrentWindow().startDragging(); }}
@@ -1438,53 +1620,37 @@ export function InspectorPanel({
           style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}
         >
           <span className="text-[11px] font-semibold text-[var(--color-muted)] uppercase tracking-wider"></span>
-          {toggleButton}
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-4 inspector-scroll-area">
-          {/* 仓库名与图标及同步按钮 */}
-          <div className="flex items-center space-x-2.5 mb-4">
-            <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
-              isOnline ? 'bg-emerald-500/10 text-emerald-600' :
-              isGithub ? 'bg-[#0066FF]/10 text-[#0066FF]' : 'bg-[#86868B]/10 text-[#86868B]'
-            }`}>
-              {isOnline ? <Globe size={16} /> : <Package className="w-4.5 h-4.5" />}
-            </div>
-            <div className="min-w-0 flex-1">
-              <h3 className="text-[14px] font-semibold text-[var(--foreground)] truncate">{selectedRepo.name}</h3>
-              <span className={`text-[10px] font-medium uppercase tracking-wider ${
-                isOnline ? 'text-emerald-600' : isGithub ? 'text-[#0066FF]' : 'text-[#86868B]'
-              }`}>
-                {isOnline ? '线上收藏' : selectedRepo.source_type}
-                {selectedRepo.author && (
-                  <span className="ml-1 text-[var(--color-muted)]">@{selectedRepo.author}</span>
-                )}
-              </span>
-            </div>
+          <div
+            className="flex items-center gap-1"
+            style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+          >
             {onToggleRepoFavorite && (() => {
               const isCollectionStarred = isRepoItemStarred(selectedRepo);
               return (
-                <Tooltip content={isCollectionStarred ? "取消星标" : "星标"}>
+                <Tooltip content={isCollectionStarred ? "取消星标" : "星标"} side="bottom">
                   <button
                     type="button"
+                    aria-label={isCollectionStarred ? "取消星标" : "星标"}
                     onClick={(e) => {
                       e.stopPropagation();
                       onToggleRepoFavorite(selectedRepo);
                     }}
-                    className={`p-1.5 rounded-lg transition-all active:scale-90 shrink-0 border cursor-pointer ${
+                    className={`p-1.5 rounded-md transition-all active:scale-90 shrink-0 cursor-pointer ${
                       isCollectionStarred
-                        ? 'text-amber-500 bg-amber-50 border-amber-200/80 hover:bg-amber-100/80'
-                        : 'text-[var(--color-muted)] hover:text-amber-500 hover:bg-amber-50/70 border-black/5'
+                        ? 'text-amber-500 hover:bg-black/[0.06]'
+                        : 'text-[var(--color-muted)] hover:text-amber-500 hover:bg-black/[0.06]'
                     }`}
                   >
-                    <Star className={`w-4 h-4 ${isCollectionStarred ? 'fill-amber-500 text-amber-500' : ''}`} />
+                    <Star className={`w-4 h-4 ${isCollectionStarred ? 'text-amber-500' : ''}`} />
                   </button>
                 </Tooltip>
               );
             })()}
             {!isOnline && (
-              <Tooltip content="更新当前仓库">
+              <Tooltip content="更新当前仓库" side="bottom">
                 <button
+                  type="button"
+                  aria-label="更新当前仓库"
                   onClick={(e) => {
                     if (onUpdateRepos) {
                       onUpdateRepos(e, [selectedRepo]);
@@ -1497,24 +1663,61 @@ export function InspectorPanel({
                         .catch(console.error);
                     }
                   }}
-                  className="p-1.5 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors shrink-0 border border-black/5"
+                  className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.06] transition-colors shrink-0 cursor-pointer"
                 >
                   <RefreshCw className="w-4 h-4" />
                 </button>
               </Tooltip>
             )}
             {isOnline && onlineUrl && (
-              <Tooltip content="在浏览器中打开">
-                <a
-                  href={onlineUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="p-1.5 rounded-lg text-[var(--color-muted)] hover:text-emerald-600 hover:bg-emerald-500/10 transition-colors shrink-0 border border-black/5"
+              <Tooltip content="在浏览器中打开" side="bottom">
+                <button
+                  type="button"
+                  aria-label="在浏览器中打开"
+                  onClick={() => openUrl(onlineUrl).catch(console.error)}
+                  className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-emerald-600 hover:bg-emerald-500/10 transition-colors shrink-0 cursor-pointer"
                 >
-                  <Globe className="w-4 h-4" />
-                </a>
+                  <ExternalLink className="w-4 h-4" />
+                </button>
               </Tooltip>
             )}
+            {(onToggleRepoFavorite || !isOnline || (isOnline && onlineUrl)) && (
+              <span className="w-px h-3.5 bg-black/[0.08] mx-0.5 shrink-0" />
+            )}
+            {toggleButton}
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 inspector-scroll-area">
+          {/* 技能包名称与来源（全宽展示） */}
+          <div className="flex items-start space-x-2.5 mb-4">
+            <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+              isOnline ? 'bg-emerald-500/10 text-emerald-600' :
+              isGithub ? 'bg-[#0066FF]/10 text-[#0066FF]' : 'bg-[#86868B]/10 text-[#86868B]'
+            }`}>
+              {isOnline ? <Globe size={16} /> : <Package className="w-4.5 h-4.5" />}
+            </div>
+            <div className="min-w-0 flex-1">
+              <Tooltip content={selectedRepo.name}>
+                <h3 className="text-[14px] font-semibold text-[var(--foreground)] line-clamp-2 break-words leading-snug cursor-default">
+                  {selectedRepo.name}
+                </h3>
+              </Tooltip>
+              <div className="flex items-center gap-1.5 min-w-0 mt-0.5">
+                <span className={`text-[10px] font-medium uppercase tracking-wider shrink-0 ${
+                  isOnline ? 'text-emerald-600' : isGithub ? 'text-[#0066FF]' : 'text-[#86868B]'
+                }`}>
+                  {isOnline ? '线上收藏' : isGithub ? 'GITHUB' : '本地技能'}
+                </span>
+                {selectedRepo.author && (
+                  <Tooltip content={`@${selectedRepo.author}`}>
+                    <span className="text-[10.5px] font-medium text-[var(--color-muted)] truncate min-w-0 cursor-default">
+                      @{selectedRepo.author}
+                    </span>
+                  </Tooltip>
+                )}
+              </div>
+            </div>
           </div>
 
           {/* 路径/URL */}
@@ -1602,52 +1805,8 @@ export function InspectorPanel({
             )}
           </div>
 
-          {/* 同步至 AI Agent（线上收藏模式不显示） */}
-          {!isOnline && agents.length > 0 && (
-            <div className="mb-4">
-              <h4 className="text-[11px] font-semibold text-[var(--color-muted)] uppercase tracking-wider mb-2">同步至 AI Agent</h4>
-              <div className="space-y-1.5">
-                {agents.map(agent => {
-                  // 检查仓库下所有技能是否都同步了
-                  const syncedCount = selectedRepo.skills.filter(s => 
-                    syncRecords.some(r => r.skill_id === s.id && r.agent_id === agent.id)
-                  ).length;
-                  const allSynced = syncedCount === selectedRepo.skills.length && syncedCount > 0;
-                  const partialSynced = syncedCount > 0 && !allSynced;
-                  const isBusy = syncing[`repo_${agent.id}`];
-                  
-                  return (
-                    <button
-                      key={agent.id}
-                      disabled={isBusy}
-                      onClick={() => handleSyncRepoToAgent(agent.id, selectedRepo)}
-                      className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg border text-[12px] font-medium transition-all ${
-                        allSynced
-                          ? 'bg-green-50 border-green-200 text-green-700'
-                          : partialSynced
-                            ? 'bg-amber-50 border-amber-200 text-amber-700'
-                            : 'bg-transparent border-[var(--color-border)] text-[var(--color-muted)] hover:bg-black/5'
-                      } disabled:opacity-50`}
-                    >
-                      <div className="flex items-center space-x-2">
-                        {isBusy ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : allSynced ? (
-                          <LinkIcon className="w-3.5 h-3.5" />
-                        ) : (
-                          <Unlink className="w-3.5 h-3.5" />
-                        )}
-                        <span>{agent.display_name}</span>
-                      </div>
-                      <span className="text-[10px] opacity-60">
-                        {syncedCount}/{selectedRepo.skills.length}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+          {/* 技能包独立标签及包内子技能标签汇总 */}
+          {renderRepoTagSection([selectedRepo], '标签')}
 
           {/* 包含技能列表 */}
           <div className="mb-4">
@@ -1687,8 +1846,8 @@ export function InspectorPanel({
             </div>
           </div>
 
-          {/* 技能包独立标签及包内子技能标签汇总 */}
-          {renderRepoTagSection([selectedRepo], '标签')}
+          {/* 同步至 AI Agent（线上收藏模式不显示） */}
+          {!isOnline && renderAgentSyncSection(selectedRepo.skills, selectedRepo.name)}
 
           {/* 信息 */}
           <div>
@@ -1773,7 +1932,7 @@ export function InspectorPanel({
   if (selectedItemType === 'skill' && selectedSkills.length > 1) {
     return (
       <div 
-        className="w-64 border-l border-[var(--color-border)] bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container"
+        className="w-full bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container"
       >
         <div 
           data-tauri-drag-region
@@ -1810,9 +1969,9 @@ export function InspectorPanel({
     const isFromCollection = parentRepo && (parentRepo.repo_type === 'collection' || parentRepo.skills.length > 1);
     return (
       <div 
-        className="w-64 border-l border-[var(--color-border)] bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container"
+        className="w-full bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container"
       >
-        {/* 头部 */}
+        {/* 头部工具栏：将星标与外链操作收纳至顶栏右侧，为技能名与描述释放完整宽度 */}
         <div 
           data-tauri-drag-region
           onPointerDown={(e) => { if (e.target === e.currentTarget) getCurrentWindow().startDragging(); }}
@@ -1821,49 +1980,91 @@ export function InspectorPanel({
           style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}
         >
           <span className="text-[11px] font-semibold text-[var(--color-muted)] uppercase tracking-wider"></span>
-          {toggleButton}
+          <div
+            className="flex items-center gap-1"
+            style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+          >
+            {onToggleSkillFavorite && (
+              <Tooltip content={selectedSkill.is_favorite ? "取消星标" : "星标"} side="bottom">
+                <button
+                  type="button"
+                  aria-label={selectedSkill.is_favorite ? "取消星标" : "星标"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleSkillFavorite(selectedSkill.id);
+                  }}
+                  className={`p-1.5 rounded-md transition-all active:scale-90 shrink-0 cursor-pointer ${
+                    selectedSkill.is_favorite
+                      ? 'text-amber-500 hover:bg-black/[0.06]'
+                      : 'text-[var(--color-muted)] hover:text-amber-500 hover:bg-black/[0.06]'
+                  }`}
+                >
+                  <Star className={`w-4 h-4 ${selectedSkill.is_favorite ? 'text-amber-500' : ''}`} />
+                </button>
+              </Tooltip>
+            )}
+            {isOnline && onlineUrl && (
+              <Tooltip content="在浏览器中打开" side="bottom">
+                <button
+                  type="button"
+                  aria-label="在浏览器中打开"
+                  onClick={() => openUrl(onlineUrl).catch(console.error)}
+                  className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-emerald-600 hover:bg-emerald-500/10 transition-colors shrink-0 cursor-pointer"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                </button>
+              </Tooltip>
+            )}
+            {(onToggleSkillFavorite || (isOnline && onlineUrl)) && (
+              <span className="w-px h-3.5 bg-black/[0.08] mx-0.5 shrink-0" />
+            )}
+            {toggleButton}
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 inspector-scroll-area">
-          {/* 技能名 */}
+          {/* 技能名与来源 */}
           <div className="mb-4">
-            <div className="flex items-center space-x-2.5 mb-2">
-              <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+            <div className="flex items-start space-x-2.5 mb-2.5">
+              <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
                 isOnline ? 'bg-emerald-500/10 text-emerald-600' :
                 isGithub ? 'bg-[#0066FF]/10 text-[#0066FF]' : 'bg-[#86868B]/10 text-[#86868B]'
               }`}>
                 {isOnline ? <Globe className="w-4.5 h-4.5" /> : <FileCode className="w-4.5 h-4.5" />}
               </div>
-              <h3 className="text-[14px] font-semibold text-[var(--foreground)] line-clamp-2 flex-1 min-w-0">{selectedSkill.name}</h3>
-              {onToggleSkillFavorite && (
-                <Tooltip content={selectedSkill.is_favorite ? "取消星标" : "星标"}>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleSkillFavorite(selectedSkill.id);
-                    }}
-                    className={`p-1.5 rounded-lg transition-all active:scale-90 shrink-0 border cursor-pointer ${
-                      selectedSkill.is_favorite
-                        ? 'text-amber-500 bg-amber-50 border-amber-200/80 hover:bg-amber-100/80'
-                        : 'text-[var(--color-muted)] hover:text-amber-500 hover:bg-amber-50/70 border-black/5'
-                    }`}
-                  >
-                    <Star className={`w-4 h-4 ${selectedSkill.is_favorite ? 'fill-amber-500 text-amber-500' : ''}`} />
-                  </button>
+              <div className="min-w-0 flex-1">
+                <Tooltip content={selectedSkill.name}>
+                  <h3 className="text-[14px] font-semibold text-[var(--foreground)] line-clamp-2 break-words leading-snug cursor-default">
+                    {selectedSkill.name}
+                  </h3>
                 </Tooltip>
-              )}
+                <div className="flex items-center gap-1.5 min-w-0 mt-0.5">
+                  <span className={`text-[10px] font-medium uppercase tracking-wider shrink-0 ${
+                    isOnline ? 'text-emerald-600' : isGithub ? 'text-[#0066FF]' : 'text-[#86868B]'
+                  }`}>
+                    {isOnline ? '线上收藏' : isFromCollection ? '子技能' : isGithub ? 'GITHUB' : '本地技能'}
+                  </span>
+                  {isFromCollection && parentRepo ? (
+                    <Tooltip content={`所属技能包：${parentRepo.name}`}>
+                      <span className="text-[10.5px] font-medium text-[var(--color-muted)] truncate min-w-0 cursor-default">
+                        {parentRepo.name}
+                      </span>
+                    </Tooltip>
+                  ) : parentRepo?.author ? (
+                    <Tooltip content={`@${parentRepo.author}`}>
+                      <span className="text-[10.5px] font-medium text-[var(--color-muted)] truncate min-w-0 cursor-default">
+                        @{parentRepo.author}
+                      </span>
+                    </Tooltip>
+                  ) : null}
+                </div>
+              </div>
             </div>
             {selectedSkill.description && (
-              <p 
-                className="text-[12px] text-[var(--color-muted)] leading-relaxed max-h-[64px] overflow-hidden"
-                style={{
-                  WebkitMaskImage: 'linear-gradient(to bottom, black calc(100% - 20px), transparent 100%)',
-                  maskImage: 'linear-gradient(to bottom, black calc(100% - 20px), transparent 100%)'
-                }}
-              >
-                {selectedSkill.description}
-              </p>
+              <ExpandableDescription
+                text={selectedSkill.description}
+                resetKey={selectedSkill.id}
+              />
             )}
           </div>
 
@@ -1872,7 +2073,7 @@ export function InspectorPanel({
             {isOnline && onlineUrl ? (
               <button
                 onClick={() => openUrl(onlineUrl).catch(console.error)}
-                className="flex items-center justify-center space-x-1.5 px-3 py-2 bg-black/[0.04] hover:bg-black/[0.07] rounded-lg text-[12px] font-medium text-[var(--foreground)] transition-colors"
+                className="flex items-center justify-center space-x-1 px-2 py-2 bg-black/[0.04] hover:bg-black/[0.07] rounded-lg text-[12px] font-medium text-[var(--foreground)] transition-colors whitespace-nowrap"
               >
                 <Globe className="w-3.5 h-3.5" />
                 <span>打开网页</span>
@@ -1880,7 +2081,7 @@ export function InspectorPanel({
             ) : !isDetailView ? (
               <button
                 onClick={() => onOpenDrawer(selectedSkill)}
-                className="flex items-center justify-center space-x-1.5 px-3 py-2 bg-black/[0.04] hover:bg-black/[0.07] rounded-lg text-[12px] font-medium text-[var(--foreground)] transition-colors"
+                className="flex items-center justify-center space-x-1 px-2 py-2 bg-black/[0.04] hover:bg-black/[0.07] rounded-lg text-[12px] font-medium text-[var(--foreground)] transition-colors whitespace-nowrap"
               >
                 <FileText className="w-3.5 h-3.5" />
                 <span>查看文档</span>
@@ -1888,7 +2089,7 @@ export function InspectorPanel({
             ) : null}
             <button
               onClick={() => onGeneratePrompt(selectedSkill)}
-              className="flex items-center justify-center space-x-1.5 px-3 py-2 bg-[var(--color-primary)]/10 hover:bg-[var(--color-primary)]/20 text-[var(--color-primary)] rounded-lg text-[12px] font-medium transition-colors"
+              className="flex items-center justify-center space-x-1 px-2 py-2 bg-[var(--color-primary)]/10 hover:bg-[var(--color-primary)]/20 text-[var(--color-primary)] rounded-lg text-[12px] font-medium transition-colors whitespace-nowrap"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>引用提示词</span>
@@ -1904,9 +2105,11 @@ export function InspectorPanel({
               <div className="flex items-center space-x-0.5">
                 <Tooltip content={isOnline ? "复制链接" : "复制路径"}>
                   <button
-                    onClick={() => { 
-                      navigator.clipboard.writeText(isOnline && onlineUrl ? onlineUrl : selectedSkill.local_path); 
-                      showToast(isOnline ? '链接已复制' : '路径已复制'); 
+                    onClick={() => {
+                      navigator.clipboard.writeText(
+                        isOnline && onlineUrl ? onlineUrl : getSkillFolderPath(selectedSkill, parentRepo?.path)
+                      );
+                      showToast(isOnline ? '链接已复制' : '路径已复制');
                       invoke('increment_skill_use_count', { id: selectedSkill.id }).catch(() => {});
                     }}
                     className="p-1 rounded hover:bg-black/5 text-[var(--color-muted)] hover:text-[var(--foreground)] transition-colors shrink-0"
@@ -1971,61 +2174,33 @@ export function InspectorPanel({
               >
                 {onlineUrl}
               </button>
-            ) : (
-              <Tooltip content={selectedSkill.local_path} side="bottom">
-                <p 
-                  onDoubleClick={() => { 
-                    navigator.clipboard.writeText(selectedSkill.local_path); 
-                    showToast('路径已复制'); 
-                    invoke('increment_skill_use_count', { id: selectedSkill.id }).catch(() => {});
-                  }}
-                  className="text-[11px] text-[var(--color-muted)] truncate w-full bg-black/[0.03] border border-black/[0.04] px-2 py-1.5 rounded cursor-default select-none"
-                >
-                  {selectedSkill.local_path}
-                </p>
-              </Tooltip>
-            )}
+            ) : (() => {
+              const folderPath = getSkillFolderPath(selectedSkill, parentRepo?.path);
+              return (
+                <Tooltip content={folderPath} side="bottom">
+                  <p
+                    onDoubleClick={() => {
+                      navigator.clipboard.writeText(folderPath);
+                      showToast('路径已复制');
+                      invoke('increment_skill_use_count', { id: selectedSkill.id }).catch(() => {});
+                    }}
+                    className="text-[11px] text-[var(--color-muted)] truncate w-full bg-black/[0.03] border border-black/[0.04] px-2 py-1.5 rounded cursor-default select-none"
+                  >
+                    {folderPath}
+                  </p>
+                </Tooltip>
+              );
+            })()}
           </div>
 
           {/* 上下文占用 / 规模 */}
           {!isOnline && renderCapacitySection()}
 
-          {/* 同步至 AI Agent */}
-          {!isOnline && agents.length > 0 && (
-            <div className="mb-4">
-              <h4 className="text-[11px] font-semibold text-[var(--color-muted)] uppercase tracking-wider mb-2">同步至 AI Agent</h4>
-              <div className="space-y-1.5">
-                {agents.map(agent => {
-                  const isSynced = skillSyncRecords.some(r => r.agent_id === agent.id);
-                  const isBusy = syncing[agent.id];
-                  return (
-                    <button
-                      key={agent.id}
-                      disabled={isBusy}
-                      onClick={() => handleToggleSync(agent.id, selectedSkill.id, isSynced)}
-                      className={`w-full flex items-center px-2.5 py-2 rounded-lg border text-[12px] font-medium transition-all ${
-                        isSynced
-                          ? 'bg-green-50 border-green-200 text-green-700 hover:bg-green-100'
-                          : 'bg-transparent border-[var(--color-border)] text-[var(--color-muted)] hover:bg-black/5'
-                      } disabled:opacity-50`}
-                    >
-                      {isBusy ? (
-                        <Loader2 className="w-3.5 h-3.5 mr-2 animate-spin" />
-                      ) : isSynced ? (
-                        <LinkIcon className="w-3.5 h-3.5 mr-2" />
-                      ) : (
-                        <Unlink className="w-3.5 h-3.5 mr-2" />
-                      )}
-                      <span>{agent.display_name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
           {/* 标签 */}
           {renderTagSection([selectedSkill])}
+
+          {/* 同步至 AI Agent */}
+          {!isOnline && renderAgentSyncSection([selectedSkill], selectedSkill.name)}
 
           {/* 信息 */}
           <div>
@@ -2063,7 +2238,7 @@ export function InspectorPanel({
 
   // 兜底
   return (
-    <div className="w-64 border-l border-[var(--color-border)] bg-transparent flex flex-col shrink-0 h-full">
+    <div className="w-full bg-transparent flex flex-col shrink-0 h-full">
       <div 
         data-tauri-drag-region
         onPointerDown={(e) => { if (e.target === e.currentTarget) getCurrentWindow().startDragging(); }}

@@ -398,9 +398,9 @@ export function PromptCatalogView({
     activeChannel === 'prompts-chat' ? displayedItems : displayedItems.slice(0, visibleCount);
 
   return (
-    <div className="max-w-5xl mx-auto px-6 py-6 space-y-5">
+    <div className="@container max-w-5xl mx-auto px-6 py-6 space-y-5">
       {/* 顶部标题 + 4 频道分段切换控件 */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+      <div className="flex flex-col @[680px]:flex-row @[680px]:items-center justify-between gap-3">
         <div>
           <h1 className="text-[20px] font-bold text-[var(--foreground)] tracking-tight">
             提示词精选
@@ -410,7 +410,7 @@ export function PromptCatalogView({
           </p>
         </div>
 
-        <div className="inline-flex p-1 rounded-xl bg-black/[0.05] self-start md:self-auto flex-wrap">
+        <div className="inline-flex p-1 rounded-xl bg-black/[0.05] self-start @[680px]:self-auto flex-wrap">
           {CHANNEL_TABS.map(tab => {
             const active = tab.id === activeChannel;
             return (
@@ -585,7 +585,7 @@ export function PromptCatalogView({
         </div>
       ) : (
         <>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 @[560px]:grid-cols-2 @[840px]:grid-cols-3 gap-3">
             {slicedItems.map(item => {
               const isInstalled = installedPromptTitles.has(item.title.trim().toLowerCase());
               const isInstalling = installingPromptIds.has(item.id);

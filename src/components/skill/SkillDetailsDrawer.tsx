@@ -8,6 +8,7 @@ import rehypeRaw from "rehype-raw";
 import { showToast } from '../ui/Toast';
 import { franc } from "franc-min";
 import { formatTokens } from "../../utils";
+import { getSkillFolderPath } from "../../utils/skillPath";
 
 import { Skill } from "../../types";
 
@@ -272,8 +273,8 @@ export function SkillDetailsDrawer({ skill, isOpen, onClose, onGeneratePrompt }:
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          navigator.clipboard.writeText(skill.local_path);
-                          showToast("skill文件路径已复制到剪切板");
+                          navigator.clipboard.writeText(getSkillFolderPath(skill));
+                          showToast("路径已复制");
                           invoke('increment_skill_use_count', { id: skill.id });
                         }}
                         className="p-1 rounded hover:bg-black/5 text-[var(--color-muted)] hover:text-[var(--foreground)] transition-colors"
@@ -367,8 +368,7 @@ export function SkillDetailsDrawer({ skill, isOpen, onClose, onGeneratePrompt }:
                           <span>~{formatTokens(capacity.token_count)} Tokens</span>
                         </div>
                         <div className="text-[10px] opacity-70 mt-1 italic leading-relaxed">
-                          * 仅统计当前目录及子目录下的文本实体<br />
-                          * 无关依赖已自动过滤 (如 node_modules 等)
+                          * 仅统计当前目录及子目录下的文本实体
                         </div>
                       </div>
                     }

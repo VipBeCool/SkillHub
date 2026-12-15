@@ -1,10 +1,57 @@
-import React, { useState, useTransition, useMemo, useEffect } from 'react';
+import React, { useState, useTransition, useMemo, useEffect, useRef } from 'react';
 import { GroupedRepo, Skill, SyncRecord, AgentConfig, CloningRepo } from '../../types';
 import { RepoCard } from './RepoCard';
 import { SkillCard } from './SkillCard';
 import { CloningCard } from './CloningCard';
 import { ChevronDown, ChevronRight, Loader2 } from 'lucide-react';
 import { isRepoItemStarred } from '../../utils/favoriteStore';
+
+const EMPTY_AGENTS: AgentConfig[] = [];
+const INITIAL_GRID_SUB_SKILLS = 60;
+const GRID_SUB_SKILLS_STEP = 100;
+
+interface SubSkillsGridSectionProps {
+  items: { skill: Skill; repo: GroupedRepo }[];
+  renderLimit: number;
+  selectedSkillIds: Set<string>;
+  syncedAgentsBySkillId: Map<string, AgentConfig[]>;
+  onSelectSkill: (skill: Skill, repo: GroupedRepo, e: React.MouseEvent) => void;
+  onDoubleClickSkill: (skill: Skill, repo: GroupedRepo) => void;
+  onContextMenuSkill: (e: React.MouseEvent, skill: Skill) => void;
+  onFavoriteToggle: (e: React.MouseEvent, skill: Skill) => void;
+}
+
+/** 独立记忆化的子技能网格片段：切换勾选框显隐时跳过整块数百张卡片的同步重渲染 */
+const SubSkillsGridSection = React.memo(function SubSkillsGridSection({
+  items,
+  renderLimit,
+  selectedSkillIds,
+  syncedAgentsBySkillId,
+  onSelectSkill,
+  onDoubleClickSkill,
+  onContextMenuSkill,
+  onFavoriteToggle,
+}: SubSkillsGridSectionProps) {
+  const visibleItems = useMemo(() => items.slice(0, renderLimit), [items, renderLimit]);
+  return (
+    <>
+      {visibleItems.map(({ skill, repo }) => (
+        <SkillCard
+          key={skill.id}
+          skill={skill}
+          isSelected={selectedSkillIds.has(skill.id)}
+          onClick={(e) => onSelectSkill(skill, repo, e)}
+          onDoubleClick={() => onDoubleClickSkill(skill, repo)}
+          onContextMenu={(e) => onContextMenuSkill(e, skill)}
+          parentRepoName={repo.name}
+          isSubSkill={true}
+          syncedAgents={syncedAgentsBySkillId.get(skill.id) ?? EMPTY_AGENTS}
+          onFavoriteToggle={onFavoriteToggle}
+        />
+      ))}
+    </>
+  );
+});
 
 interface CategorizedViewProps {
   repos: GroupedRepo[];
@@ -58,9 +105,13 @@ export function CategorizedView({
     return localStorage.getItem('skillhub_show_sub_skills') === 'true';
   });
 
-  // 2. 实际用于重型子技能列表渲染的状态（非阻塞后台过渡调度）
+  // 2. 实际用于子技能网格挂载的状态（勾选时异步挂载，取消勾选时先首帧隐藏再延后卸载）
   const [renderedSubSkills, setRenderedSubSkills] = useState(showSubSkills);
   const [isPending, startTransition] = useTransition();
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
+  const unmountFrameRef = useRef<number | null>(null);
+  const unmountTimerRef = useRef<number | null>(null);
 
   const [collectionsCollapsed, setCollectionsCollapsed] = useState(() => {
     return localStorage.getItem('skillhub_collections_collapsed') === 'true';
@@ -80,18 +131,58 @@ export function CategorizedView({
     return collections.flatMap(repo => (repo.skills || []).map(skill => ({ skill, repo })));
   }, [collections]);
 
-  // 3. 渐进分帧挂载限制（首帧极速挂载前 60 个填满视口，次帧瞬间补齐全部，避免一次性塞入成百上千节点卡顿主线程）
-  const [renderLimit, setRenderLimit] = useState(showSubSkills ? 99999 : 60);
+  // 一次性预计算每个技能的已同步 Agent，避免大列表逐项 O(N*M) 过滤
+  const syncedAgentsBySkillId = useMemo(() => {
+    const map = new Map<string, AgentConfig[]>();
+    if (syncRecords.length === 0 || agents.length === 0) return map;
+    const agentById = new Map(agents.map((a) => [a.id, a]));
+    for (const r of syncRecords) {
+      const agent = agentById.get(r.agent_id);
+      if (!agent) continue;
+      let list = map.get(r.skill_id);
+      if (!list) {
+        list = [];
+        map.set(r.skill_id, list);
+      }
+      if (!list.includes(agent)) {
+        list.push(agent);
+      }
+    }
+    return map;
+  }, [syncRecords, agents]);
+
+  // 3. 按需滚动分批加载（首屏挂载 60 张卡片，接近底部自动续载，避免一次性挂载数百张卡片造成主线程负担）
+  const [renderLimit, setRenderLimit] = useState(INITIAL_GRID_SUB_SKILLS);
+
+  const clearPendingUnmount = () => {
+    if (unmountFrameRef.current !== null) {
+      cancelAnimationFrame(unmountFrameRef.current);
+      unmountFrameRef.current = null;
+    }
+    if (unmountTimerRef.current !== null) {
+      window.clearTimeout(unmountTimerRef.current);
+      unmountTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => clearPendingUnmount, []);
 
   useEffect(() => {
-    if (renderedSubSkills) {
-      setRenderLimit(60);
-      const timer = setTimeout(() => {
-        setRenderLimit(allSubSkillItems.length);
-      }, 40);
-      return () => clearTimeout(timer);
-    }
-  }, [renderedSubSkills, allSubSkillItems.length]);
+    if (!showSubSkills || !renderedSubSkills || renderLimit >= allSubSkillItems.length) return;
+    const sentinel = loadMoreRef.current;
+    const root = scrollContainerRef.current;
+    if (!sentinel) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setRenderLimit((prev) => Math.min(allSubSkillItems.length, prev + GRID_SUB_SKILLS_STEP));
+        }
+      },
+      { root, rootMargin: '600px 0px' }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [showSubSkills, renderedSubSkills, renderLimit, allSubSkillItems.length]);
 
   // 统计当前实际展示的技能总数（单技能 + 展开的组合包子技能 / 或标签筛选命中的子技能）
   const isTagMatchedMode = extraMatchedSubSkills !== undefined;
@@ -101,14 +192,29 @@ export function CategorizedView({
 
   const handleToggleSubSkills = () => {
     const newValue = !showSubSkills;
-    // 立即更新复选框视觉，0延迟跟手
+    clearPendingUnmount();
+    // 立即更新复选框与显隐状态，首帧 0 延迟响应
     setShowSubSkills(newValue);
     localStorage.setItem('skillhub_show_sub_skills', String(newValue));
 
-    // 后台非阻塞渲染重型子技能列表
-    startTransition(() => {
-      setRenderedSubSkills(newValue);
-    });
+    if (newValue) {
+      setRenderLimit(INITIAL_GRID_SUB_SKILLS);
+      if (!renderedSubSkills) {
+        startTransition(() => {
+          setRenderedSubSkills(true);
+        });
+      }
+    } else {
+      // 取消勾选时已通过 CSS hidden 在首帧瞬时隐藏，等本帧绘制完成后再卸载 DOM 节点
+      unmountFrameRef.current = requestAnimationFrame(() => {
+        unmountFrameRef.current = null;
+        unmountTimerRef.current = window.setTimeout(() => {
+          unmountTimerRef.current = null;
+          setRenderedSubSkills(false);
+          setRenderLimit(INITIAL_GRID_SUB_SKILLS);
+        }, 0);
+      });
+    }
   };
 
   const toggleCollections = () => {
@@ -125,6 +231,7 @@ export function CategorizedView({
 
   return (
     <div
+      ref={scrollContainerRef}
       className="flex-1 flex flex-col px-6 pt-0 pb-20 overflow-y-auto hover-scroll"
     >
       {/* 正在拉取分组（独立展示，拉取中无需分类，完成后自动归类） */}
@@ -261,21 +368,38 @@ export function CategorizedView({
                   onFavoriteToggle={onRepoFavoriteToggle || ((e, r) => r.skills[0] && onFavoriteToggle(e, r.skills[0]))}
                 />
               ))}
-              {(isTagMatchedMode ? matchedSubSkills : (renderedSubSkills ? allSubSkillItems.slice(0, renderLimit) : [])).map(({ skill, repo }) => (
-                <SkillCard
-                  key={skill.id}
-                  skill={skill}
-                  isSelected={selectedSkillIds.has(skill.id)}
-                  onClick={(e) => onSelectSkill(skill, repo, e)}
-                  onDoubleClick={() => onDoubleClickSkill(skill, repo)}
-                  onContextMenu={(e) => onContextMenuSkill(e, skill)}
-                  parentRepoName={repo.name}
-                  isSubSkill={true}
-                  syncRecords={syncRecords}
-                  agents={agents}
-                  onFavoriteToggle={onFavoriteToggle}
-                />
-              ))}
+              {isTagMatchedMode ? (
+                matchedSubSkills.map(({ skill, repo }) => (
+                  <SkillCard
+                    key={skill.id}
+                    skill={skill}
+                    isSelected={selectedSkillIds.has(skill.id)}
+                    onClick={(e) => onSelectSkill(skill, repo, e)}
+                    onDoubleClick={() => onDoubleClickSkill(skill, repo)}
+                    onContextMenu={(e) => onContextMenuSkill(e, skill)}
+                    parentRepoName={repo.name}
+                    isSubSkill={true}
+                    syncedAgents={syncedAgentsBySkillId.get(skill.id) ?? EMPTY_AGENTS}
+                    onFavoriteToggle={onFavoriteToggle}
+                  />
+                ))
+              ) : renderedSubSkills ? (
+                <div className={showSubSkills ? 'contents' : 'hidden'}>
+                  <SubSkillsGridSection
+                    items={allSubSkillItems}
+                    renderLimit={renderLimit}
+                    selectedSkillIds={selectedSkillIds}
+                    syncedAgentsBySkillId={syncedAgentsBySkillId}
+                    onSelectSkill={onSelectSkill}
+                    onDoubleClickSkill={onDoubleClickSkill}
+                    onContextMenuSkill={onContextMenuSkill}
+                    onFavoriteToggle={onFavoriteToggle}
+                  />
+                  {showSubSkills && renderLimit < allSubSkillItems.length && (
+                    <div ref={loadMoreRef} className="col-span-full h-1" aria-hidden="true" />
+                  )}
+                </div>
+              ) : null}
             </div>
           )}
         </div>

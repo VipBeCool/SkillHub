@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { Plus, Download, Star, LayoutGrid, Trash2, Trash, FolderPlus, MoreHorizontal, X, Folder, Edit2, FolderX, Tag, PanelRightClose, ChevronRight, ChevronDown, Loader2, Copy, RotateCcw, MessageSquareQuote, Globe, SlidersHorizontal, Check, Minus } from "lucide-react";
+import { Plus, Download, Star, LayoutGrid, Trash2, Trash, FolderPlus, MoreHorizontal, X, Folder, Edit2, FolderX, Tag, PanelRightClose, PanelRightOpen, ChevronRight, ChevronDown, Loader2, Copy, RotateCcw, MessageSquareQuote, Globe, SlidersHorizontal, Check, Minus } from "lucide-react";
 import { Prompt, PromptGroup, PromptVersion } from "./types";
 import { PromptCard } from "./components/prompt/PromptCard";
 import { SelectionArea, SelectionEvent } from "@viselect/react";
@@ -17,6 +17,7 @@ import { ContextMenu, useContextMenu, type ContextMenuItem } from "./components/
 import { QuickLookModal } from "./components/ui/QuickLookModal";
 import { TagSelectorPopover } from "./components/ui/TagSelectorPopover";
 import { TagManagerModal } from "./components/ui/TagManagerModal";
+import { ExpandableDescription } from "./components/inspector/ExpandableDescription";
 import {
   computeTagStats,
   parseTags,
@@ -302,7 +303,7 @@ export function PromptSidebarNav({
                 setTagManagerEditTarget(null);
                 setIsTagManagerOpen(true);
               }}
-              className="p-0.5 rounded text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors"
+              className="p-0.5 -mr-1 rounded text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
             </button>
@@ -333,7 +334,7 @@ export function PromptSidebarNav({
                 )}
                 <span className="truncate">{tagStat.name}</span>
               </span>
-              <span className="text-[11px] text-[var(--color-muted)] shrink-0 ml-1">{tagStat.count}</span>
+              <span className="text-[11px] text-[var(--color-muted)] tabular-nums text-right shrink-0 ml-1">{tagStat.count}</span>
             </button>
           ))}
           {tagList.length > 10 && (
@@ -483,6 +484,8 @@ interface PromptModuleProps {
   onTitleChange: (title: string, icon: string) => void;
   onToggleInspector?: () => void;
   onOpenInspector?: () => void;
+  /** 右侧检查器当前是否处于隐藏后的临时滑出态 */
+  isInspectorPeek?: boolean;
   onOpenPromptDetail?: (title: string, promptId?: string, isEditing?: boolean, newTab?: boolean) => void;
   onViewInStore?: (resourceId: string) => void;
 }
@@ -492,7 +495,7 @@ interface PromptInspectorData {
   versions: PromptVersion[];
 }
 
-export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChange, onFilterChange, onTitleChange, onToggleInspector, onOpenInspector, onOpenPromptDetail, onViewInStore }: PromptModuleProps) {
+export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChange, onFilterChange, onTitleChange, onToggleInspector, onOpenInspector, isInspectorPeek = false, onOpenPromptDetail, onViewInStore }: PromptModuleProps) {
   const [prompts, setPrompts] = useState<Prompt[]>([]);
   const [allPromptsPool, setAllPromptsPool] = useState<Prompt[]>([]);
   const [groups, setGroups] = useState<PromptGroup[]>([]);
@@ -708,7 +711,7 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
             <button
               type="button"
               onClick={() => setIsPromptTagManagerOpen(true)}
-              className="p-0.5 rounded text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors"
+              className="p-0.5 -mr-1 rounded text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer"
             >
               <SlidersHorizontal className="w-3 h-3" />
             </button>
@@ -1262,15 +1265,15 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
       {/* 主内容区 */}
       <div className="flex-1 flex flex-col h-full min-w-0 bg-white">
         <div 
-          className="pt-5 pb-3 px-6 bg-white flex items-center justify-between shrink-0 relative z-0"
+          className="pt-5 pb-3 px-6 bg-white flex items-center justify-between gap-3 shrink-0 relative z-0"
         >
-          <div className="flex items-center space-x-3">
-            <h1 className="text-[15px] font-medium tracking-tight text-[var(--foreground)] flex items-center">
+          <div className="flex items-center space-x-3 min-w-0">
+            <h1 className="text-[15px] font-medium tracking-tight text-[var(--foreground)] flex items-center min-w-0 truncate">
               {filterLabel}
-              <span className="bg-black/5 text-[var(--color-muted)] text-[11px] px-2 py-0.5 rounded-full font-medium ml-2">{prompts.length}</span>
+              <span className="bg-black/5 text-[var(--color-muted)] text-[11px] px-2 py-0.5 rounded-full font-medium ml-2 shrink-0">{prompts.length}</span>
             </h1>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             {prompts.length > 0 && filter === "trash" && (
               <button
                 onClick={handleEmptyTrash}
@@ -1351,9 +1354,10 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
                 selectables=".prompt-card"
                 features={{ touch: false, range: true, singleTap: { allow: false } }}
               >
-                {/* grid 内容区，flex-1 确保空白区也在 SelectionArea 范围内 */}
+                {/* grid 内容区，使用自适应列宽替代视口断点，随左右边栏缩放平滑调整列数 */}
                 <div 
-                  className="prompt-grid flex-1 px-6 pt-3 pb-20 grid grid-cols-2 xl:grid-cols-3 gap-4 content-start"
+                  className="prompt-grid flex-1 px-6 pt-3 pb-20 grid gap-4 content-start"
+                  style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))' }}
                   onPointerDown={(e) => {
                     // 点击网格空白处（非卡片）时清空选择，不调用 stopPropagation 确保事件继续冒泡给 SelectionArea
                     if (e.target === e.currentTarget) {
@@ -1453,7 +1457,7 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
 
                 return (
                   <div 
-                    className="w-64 border-l border-[var(--color-border)] bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container"
+                    className="w-full bg-transparent flex flex-col shrink-0 h-full overflow-hidden inspector-container"
                   >
                     {/* 头部 */}
                     <div 
@@ -1465,12 +1469,12 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
                     >
                       <span className="text-[11px] font-semibold text-[var(--color-muted)] uppercase tracking-wider"></span>
                       {onToggleInspector && (
-                        <Tooltip content="收起检查器 (⌘/)">
+                        <Tooltip content={isInspectorPeek ? "锁定打开检查器 (⌘/)" : "收起检查器 (⌘/)"}>
                           <button
                             onClick={onToggleInspector}
-                            className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.06] transition-colors"
+                            className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.06] transition-colors cursor-pointer"
                           >
-                            <PanelRightClose className="w-4 h-4" />
+                            {isInspectorPeek ? <PanelRightOpen className="w-4 h-4" /> : <PanelRightClose className="w-4 h-4" />}
                           </button>
                         </Tooltip>
                       )}
@@ -1550,7 +1554,7 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
                             <button
                               type="button"
                               onClick={() => setIsPromptTagManagerOpen(true)}
-                              className="p-0.5 rounded text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors"
+                              className="p-0.5 -mr-1 rounded text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer"
                             >
                               <SlidersHorizontal className="w-3 h-3" />
                             </button>
@@ -1583,7 +1587,7 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
               if (selectedIds.size > 1) {
                 return (
                   <div 
-                    className="bg-transparent border-l border-[var(--color-border)] flex flex-col shrink-0 h-full overflow-hidden w-64 inspector-container"
+                    className="bg-transparent flex flex-col shrink-0 h-full overflow-hidden w-full inspector-container"
                   >
                     <div 
                       className="px-4 h-10 flex items-center justify-between shrink-0"
@@ -1594,12 +1598,12 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
                     >
                       <span className="text-[11px] font-semibold text-[var(--color-muted)] uppercase tracking-wide"></span>
                       {onToggleInspector && (
-                        <Tooltip content="收起检查器 (⌘/)">
+                        <Tooltip content={isInspectorPeek ? "锁定打开检查器 (⌘/)" : "收起检查器 (⌘/)"}>
                           <button
                             onClick={onToggleInspector}
-                            className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.06] transition-colors"
+                            className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.06] transition-colors cursor-pointer"
                           >
-                            <PanelRightClose className="w-4 h-4" />
+                            {isInspectorPeek ? <PanelRightOpen className="w-4 h-4" /> : <PanelRightClose className="w-4 h-4" />}
                           </button>
                         </Tooltip>
                       )}
@@ -1644,7 +1648,7 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
             if (!p) {
               if (isDetailMode) {
                 return (
-                  <div className="bg-transparent border-l border-[var(--color-border)] flex flex-col shrink-0 h-full overflow-hidden w-64 items-center justify-center p-4">
+                  <div className="bg-transparent flex flex-col shrink-0 h-full overflow-hidden w-full items-center justify-center p-4">
                     <Loader2 className="w-5 h-5 text-[var(--color-muted)] animate-spin" />
                   </div>
                 );
@@ -1654,7 +1658,7 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
 
             return (
               <div 
-                className="bg-transparent border-l border-[var(--color-border)] flex flex-col shrink-0 h-full overflow-hidden w-64 inspector-container"
+                className="bg-transparent flex flex-col shrink-0 h-full overflow-hidden w-full inspector-container"
               >
                 <div 
                   className="px-4 h-10 flex items-center justify-between shrink-0"
@@ -1667,12 +1671,12 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
                   <div className="flex items-center gap-1">
 
                     {onToggleInspector && (
-                      <Tooltip content="收起检查器 (⌘/)">
+                      <Tooltip content={isInspectorPeek ? "锁定打开检查器 (⌘/)" : "收起检查器 (⌘/)"}>
                         <button
                           onClick={onToggleInspector}
-                          className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.06] transition-colors"
+                          className="p-1.5 rounded-md text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/[0.06] transition-colors cursor-pointer"
                         >
-                          <PanelRightClose className="w-4 h-4" />
+                          {isInspectorPeek ? <PanelRightOpen className="w-4 h-4" /> : <PanelRightClose className="w-4 h-4" />}
                         </button>
                       </Tooltip>
                     )}
@@ -1682,28 +1686,29 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
                   <div>
                     <h3 className="text-[14px] font-semibold text-[var(--foreground)] mb-1">{p.title}</h3>
                     {p.description && (
-                      <p 
-                        className="text-[12px] text-[var(--color-muted)] leading-relaxed max-h-[58px] overflow-hidden"
-                        style={{
-                          WebkitMaskImage: 'linear-gradient(to bottom, black calc(100% - 20px), transparent 100%)',
-                          maskImage: 'linear-gradient(to bottom, black calc(100% - 20px), transparent 100%)'
-                        }}
-                      >
-                        {p.description}
-                      </p>
+                      <ExpandableDescription
+                        text={p.description}
+                        resetKey={p.id}
+                        tooltipTitle="提示词描述"
+                      />
                     )}
                   </div>
-                  <div 
-                    className="bg-[var(--color-background)] rounded-lg p-3 max-h-[148px] overflow-hidden relative select-text"
-                    style={{
-                      WebkitMaskImage: 'linear-gradient(to bottom, black calc(100% - 36px), transparent 100%)',
-                      maskImage: 'linear-gradient(to bottom, black calc(100% - 36px), transparent 100%)'
-                    }}
-                  >
-                    <p className="text-[12px] text-[var(--foreground)] leading-relaxed whitespace-pre-wrap font-mono select-text">
-                      {p.content}
-                    </p>
-                  </div>
+                  {(() => {
+                    // 预览卡片忽略纯空行，提升有限高度内的有效信息密度
+                    const compactContent = (p.content || "")
+                      .split(/\r?\n/)
+                      .map(line => line.trimEnd())
+                      .filter(line => line.trim().length > 0)
+                      .join("\n");
+                    if (!compactContent) return null;
+                    return (
+                      <div className="bg-[var(--color-background)] border border-black/[0.04] rounded-lg p-3 select-text">
+                        <p className="text-[12px] text-[var(--foreground)] leading-relaxed whitespace-pre-wrap break-words font-mono line-clamp-6 select-text">
+                          {compactContent}
+                        </p>
+                      </div>
+                    );
+                  })()}
                   
                   {renderPromptTagSection([p], '标签')}
 
@@ -1717,27 +1722,33 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
                           <button
                             type="button"
                             onClick={() => onViewInStore?.(storeRes.id)}
-                            className="inline-flex items-center gap-1 text-[12px] text-[var(--color-primary)] hover:underline font-medium cursor-pointer"
+                            className="inline-flex items-center gap-1 text-[12px] text-[var(--foreground)]/80 hover:text-[var(--color-primary)] hover:underline font-medium transition-colors cursor-pointer"
                             title="在资源社区中查看此提示词"
                           >
-                            <Globe size={12} />
+                            <Globe size={12} className="opacity-70" />
                             <span>在资源社区中查看</span>
                           </button>
                         </div>
                       );
                     })()}
-                    <div className="flex items-center justify-between">
-                      <span className="text-[var(--color-muted)]">分组</span>
-                      <select 
-                        value={p.group_id || ""} 
-                        onChange={(e) => handleInspectorUpdateGroup(p, e.target.value || null)}
-                        className="text-[12px] text-[var(--foreground)] font-medium bg-transparent border-none outline-none text-right appearance-none cursor-pointer hover:text-[var(--color-primary)] transition-colors pr-0"
-                      >
-                        <option value="">未分组</option>
-                        {groups.map(g => (
-                          <option key={g.id} value={g.id}>{g.name}</option>
-                        ))}
-                      </select>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--color-muted)] shrink-0">分组</span>
+                      <div className="relative inline-flex items-center justify-end min-w-0 max-w-[160px] group/select">
+                        <span className="text-[12px] text-[var(--foreground)] font-medium group-hover/select:text-[var(--color-primary)] transition-colors truncate">
+                          {groups.find(g => g.id === p.group_id)?.name || "未分组"}
+                        </span>
+                        <select
+                          value={p.group_id || ""}
+                          onChange={(e) => handleInspectorUpdateGroup(p, e.target.value || null)}
+                          aria-label="选择分组"
+                          className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                        >
+                          <option value="">未分组</option>
+                          {groups.map(g => (
+                            <option key={g.id} value={g.id}>{g.name}</option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
                     <div className="flex items-center justify-between">
                       <span className="text-[var(--color-muted)]">使用次数</span>

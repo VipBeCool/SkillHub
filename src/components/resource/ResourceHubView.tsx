@@ -731,7 +731,7 @@ export function ResourceHubView({
                 发现全球高口碑 AI Skills，精准装入你的本地技能库
               </h1>
               <p className="text-[13px] text-white/85 leading-relaxed">
-                聚合每日实时风向榜单、场景严选专题、可订阅 Git 技能仓库与 skills.sh 全网检索；支持安装前预览 SKILL.md，单技能毫秒级精准落盘。
+                聚合每日实时风向榜单、场景严选专题、可订阅 Git 技能仓库与 skills.sh 全网检索。
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -782,7 +782,7 @@ export function ResourceHubView({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <div className="grid grid-cols-1 @[640px]:grid-cols-2 gap-3.5">
             {(curatedLeaderboards.length > 0 ? curatedLeaderboards : CURATED_LEADERBOARDS).map(board => (
               <div
                 key={board.id}
@@ -875,7 +875,7 @@ export function ResourceHubView({
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 @[640px]:grid-cols-2 gap-2.5">
               {best100.map((item, idx) => {
                 const target = linklyItemToTarget(item)!;
                 const installs = item.installsSkillssh || item.downloadsClawhub || item.downloadsSkillhubCn;
@@ -931,7 +931,7 @@ export function ResourceHubView({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 @[540px]:grid-cols-2 @[840px]:grid-cols-3 gap-3">
             {enabledRepos.map(repo => {
               const syncing = syncingRepoIds.has(repo.id);
               return (
@@ -1201,7 +1201,7 @@ export function ResourceHubView({
                         </div>
 
                         {/* 核心指标区 */}
-                        <div className="hidden sm:flex flex-col items-end gap-0.5 shrink-0 text-right min-w-[78px]">
+                        <div className="hidden @[520px]:flex flex-col items-end gap-0.5 shrink-0 text-right min-w-[78px]">
                           {totalMetric && totalMetric > 0 ? (
                             <span className="text-[12px] font-semibold text-[var(--foreground)] tabular-nums">
                               ↓ {formatCompactCount(totalMetric)}
@@ -1411,7 +1411,7 @@ export function ResourceHubView({
                       </p>
                     </div>
 
-                    <div className="hidden sm:flex items-center gap-3 shrink-0">
+                    <div className="hidden @[520px]:flex items-center gap-3 shrink-0">
                       {item.installs && item.installs > 0 && (
                         <span className="text-[12px] font-semibold text-blue-600 tabular-nums">
                           ↓ {formatCompactCount(item.installs)}
@@ -2419,7 +2419,7 @@ export function ResourceHubView({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-white relative">
-      <div className="flex-1 min-h-0 overflow-y-auto hover-scroll">
+      <div className="@container flex-1 min-h-0 overflow-y-auto hover-scroll">
         {activeSection === 'discover' && renderDiscoverSection()}
         {activeSection === 'leaderboards' && renderLeaderboardsSection()}
         {activeSection === 'repos' && renderReposSection()}

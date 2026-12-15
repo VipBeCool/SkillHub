@@ -30,7 +30,13 @@ export interface SourceDirectory {
 
 export interface AgentConfig {
   id: string;
+  name?: string;
   display_name: string;
+  config_path?: string;
+  skills_path?: string;
+  sync_method?: string;
+  version?: string;
+  is_enabled?: boolean;
 }
 
 export interface SyncRecord {
