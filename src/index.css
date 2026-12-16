@@ -141,11 +141,71 @@
       border-color: rgba(255, 255, 255, 0.1);
     }
   }
+
+  /* 右键菜单及二级菜单统一立体阴影壳（与内部滚动区解耦，避免 WKWebView 偶发裁切阴影） */
+  .context-menu-surface {
+    background-color: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow:
+      0 12px 32px -4px rgba(0, 0, 0, 0.16),
+      0 4px 12px -2px rgba(0, 0, 0, 0.08),
+      0 0 0 0.5px rgba(0, 0, 0, 0.04);
+  }
+  /* 隐藏边栏悬停临时滑出动画（GPU 加速平滑滑入 / 滑出，关闭结束后自动隐藏避免抢焦点） */
+  .sidebar-peek-panel {
+    will-change: transform, opacity;
+  }
+  .sidebar-peek-open {
+    transform: translate3d(0, 0, 0);
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition:
+      transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease-out,
+      visibility 0ms linear 0ms;
+  }
+  .sidebar-peek-left-closed {
+    transform: translate3d(-100%, 0, 0);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition:
+      transform 180ms cubic-bezier(0.4, 0, 0.2, 1),
+      opacity 150ms ease-in,
+      visibility 0ms linear 180ms;
+  }
+  .sidebar-peek-right-closed {
+    transform: translate3d(100%, 0, 0);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition:
+      transform 180ms cubic-bezier(0.4, 0, 0.2, 1),
+      opacity 150ms ease-in,
+      visibility 0ms linear 180ms;
+  }
+
+  /* 全局 Markdown 行内代码胶囊样式（置于 components 层，不覆盖各页面显式指定的 prose-pre / bg-* 工具类） */
+  .prose :where(:not(pre) > code):not(:where([class~="not-prose"], [class~="not-prose"] *)) {
+    background-color: rgba(0, 0, 0, 0.055);
+    border-radius: 0.3125rem;
+    padding: 0.1rem 0.35rem;
+    font-weight: 500;
+    font-size: 0.875em;
+    word-break: break-word;
+  }
 }
 
 @layer utilities {
   .prose :where(h1, h2, h3, h4, h5, h6) {
     text-align: left !important;
+  }
+
+  /* 全局移除 @tailwindcss/typography 默认给行内代码前后添加的字面反引号 */
+  .prose :where(code):not(:where([class~="not-prose"], [class~="not-prose"] *))::before,
+  .prose :where(code):not(:where([class~="not-prose"], [class~="not-prose"] *))::after {
+    content: none !important;
   }
 }
 

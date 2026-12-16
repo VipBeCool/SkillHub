@@ -6,6 +6,12 @@ import remarkGfm from 'remark-gfm';
 import rehypeRaw from 'rehype-raw';
 import { Skill, GroupedRepo, Prompt } from '../../types';
 import { Tooltip } from './Tooltip';
+import { getSkillFolderPath } from '../../utils/skillPath';
+import {
+  getMarkdownLinkTitle,
+  handleMarkdownLinkClick,
+  MarkdownLinkContext,
+} from '../../utils/markdownLink';
 
 interface SkillFile {
   name: string;
@@ -226,19 +232,59 @@ export function QuickLookModal({
                   <p className="text-[13px] text-[var(--color-muted)] max-w-[300px] mx-auto">{error}</p>
                 </div>
               </div>
-            ) : skillFiles.length > 0 ? (
-              <article className="prose prose-sm dark:prose-invert max-w-none prose-headings:font-semibold prose-a:text-[var(--color-primary)]">
-                <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw]}>
-                  {cleanMarkdownContent(skillFiles[activeFileIndex]?.content)}
-                </ReactMarkdown>
-              </article>
-            ) : (
+            ) : skillFiles.length > 0 ? (() => {
+              const linkCtx: MarkdownLinkContext = {
+                baseFilePath: skillFiles[activeFileIndex]?.absolute_path,
+                localRootPath: skill && skill.source_type !== 'online' ? getSkillFolderPath(skill) : undefined,
+                remoteBaseUrl: skill?.source_type === 'online' ? (skill.online_url || undefined) : undefined,
+                onOpenLocalFile: (targetPath) => {
+                  const idx = skillFiles.findIndex(f => f.absolute_path === targetPath);
+                  if (idx >= 0) {
+                    setActiveFileIndex(idx);
+                    return true;
+                  }
+                  return false;
+                },
+              };
+              return (
+                <article className="prose prose-sm dark:prose-invert max-w-none prose-headings:font-semibold prose-a:text-[var(--color-primary)]">
+                  <ReactMarkdown
+                    remarkPlugins={[remarkGfm]}
+                    rehypePlugins={[rehypeRaw]}
+                    components={{
+                      a: ({ href, children, ...props }) => (
+                        <a
+                          {...props}
+                          href={href}
+                          title={getMarkdownLinkTitle(href, linkCtx)}
+                          onClick={(e) => {
+                            void handleMarkdownLinkClick(e, href, linkCtx);
+                          }}
+                        >
+                          {children}
+                        </a>
+                      ),
+                    }}
+                  >
+                    {cleanMarkdownContent(skillFiles[activeFileIndex]?.content)}
+                  </ReactMarkdown>
+                </article>
+              );
+            })() : (
               <div className="h-full flex items-center justify-center text-[13px] text-[var(--color-muted)]">
                 {skill.source_type === 'online' ? (
                   <div className="text-center flex flex-col items-center">
                     <LinkIcon className="w-8 h-8 mb-3 opacity-50" />
                     <p>{skill.description || '无描述'}</p>
-                    <a href={skill.online_url} target="_blank" rel="noreferrer" className="mt-4 text-[var(--color-primary)] hover:underline">
+                    <a
+                      href={skill.online_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={(e) => {
+                        void handleMarkdownLinkClick(e, skill.online_url);
+                      }}
+                      className="mt-4 text-[var(--color-primary)] hover:underline"
+                    >
                       打开链接
                     </a>
                   </div>
@@ -280,6 +326,20 @@ export function QuickLookModal({
                 remarkPlugins={[remarkGfm]} 
                 rehypePlugins={[rehypeRaw]}
                 components={{
+                  a({ href, children, ...props }: any) {
+                    return (
+                      <a
+                        {...props}
+                        href={href}
+                        title={getMarkdownLinkTitle(href)}
+                        onClick={(e) => {
+                          void handleMarkdownLinkClick(e, href);
+                        }}
+                      >
+                        {children}
+                      </a>
+                    );
+                  },
                   p({ children }) {
                     return <p className="leading-relaxed mb-3 whitespace-pre-wrap break-words">{children}</p>;
                   },

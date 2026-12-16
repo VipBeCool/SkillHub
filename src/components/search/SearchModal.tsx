@@ -879,9 +879,9 @@ const SEARCH_SCOPE_STORAGE_KEY = 'skillhub_last_search_scope';
       
       {/* 整体容器 */}
       <div className="w-full max-w-[960px] flex flex-col relative animate-in fade-in zoom-in-95 duration-200">
-        {/* 左侧抽屉式书签导航（长条形设计，右边缘紧密贴合防漏底，鼠标悬停平滑展开） */}
+        {/* 左侧抽屉式书签导航（紧凑耳片设计，右边缘紧密贴合防漏底，鼠标悬停平滑展开） */}
         <div 
-          className="absolute right-full mr-[-1px] top-5 flex flex-col space-y-2.5 z-30 select-none"
+          className="absolute right-full mr-[-1px] top-4 flex flex-col space-y-1.5 z-30 select-none"
           onMouseLeave={handleContainerMouseLeave}
         >
           {BOOKMARK_TABS.map((tab, idx) => {
@@ -900,29 +900,29 @@ const SEARCH_SCOPE_STORAGE_KEY = 'skillhub_last_search_scope';
                   type="button"
                   onClick={() => handleTabClick(tab.scope)}
                   onMouseEnter={() => handleTabMouseEnter(tab.scope)}
-                  className={`relative h-9 rounded-l-2xl border border-r-0 flex items-center px-2.5 cursor-pointer transition-all duration-250 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-                    isExpanded ? 'w-[104px]' : 'w-[48px]'
+                  className={`relative h-[34px] rounded-l-xl border border-r-0 flex items-center pl-[11px] pr-2 cursor-pointer transition-all duration-250 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                    isExpanded ? 'w-[96px]' : 'w-[36px]'
                   } overflow-hidden ${
                     isActive
                       ? 'bg-white dark:bg-[#2c2c2e] text-[var(--color-primary)] border-black/10 dark:border-white/10 shadow-sm font-semibold z-20'
                       : 'bg-white/90 dark:bg-[#202023]/90 hover:bg-white dark:hover:bg-[#2c2c2e] text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200 border-black/5 dark:border-white/5 backdrop-blur-md shadow-xs z-10'
                   }`}
                 >
-                  {/* 激活状态指示竖条（紧贴按钮内侧左边缘，绝不会脱节漂移） */}
+                  {/* 激活状态指示竖条（精致细条，紧贴按钮内侧左边缘） */}
                   {isActive && (
-                    <span className="absolute left-1 top-2.5 bottom-2.5 w-1 rounded-full bg-[var(--color-primary)] pointer-events-none" />
+                    <span className="absolute left-[3px] top-2 bottom-2 w-[2.5px] rounded-full bg-[var(--color-primary)] pointer-events-none" />
                   )}
 
                   {/* 默认常驻露出的 Logo */}
-                  <div className="w-5 h-5 shrink-0 flex items-center justify-center ml-0.5">
-                    <TabIcon className="w-4 h-4 text-current" />
+                  <div className="w-4 h-4 shrink-0 flex items-center justify-center">
+                    <TabIcon className="w-[15px] h-[15px] text-current" />
                   </div>
 
                   {/* 悬停向左展开时显示的标题（受控于 isExpanded，点击缩回时立即淡出） */}
-                  <div className={`ml-2 flex items-center flex-1 overflow-hidden whitespace-nowrap transition-opacity duration-150 ${
+                  <div className={`ml-1.5 flex items-center flex-1 overflow-hidden whitespace-nowrap transition-opacity duration-150 ${
                     isExpanded ? 'opacity-100 delay-50' : 'opacity-0 pointer-events-none'
                   }`}>
-                    <span className="text-xs font-medium whitespace-nowrap">{tab.label}</span>
+                    <span className="text-[11.5px] font-medium whitespace-nowrap">{tab.label}</span>
                   </div>
 
                   {/* 右侧无缝延伸舌片：向右穿透 14px 深入主面板，彻底杜绝任何动画位移或边缘微隙漏底 */}
@@ -1758,7 +1758,7 @@ const SEARCH_SCOPE_STORAGE_KEY = 'skillhub_last_search_scope';
                           }}
                           className="px-3.5 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer"
                         >
-                          <ExternalLink className="w-3.5 h-3.5" />
+                          <GithubIcon className="w-3.5 h-3.5" />
                           <span>在 GitHub 网页查看</span>
                         </button>
                       </div>
@@ -1995,7 +1995,7 @@ const SEARCH_SCOPE_STORAGE_KEY = 'skillhub_last_search_scope';
                                 </button>
                               </Tooltip>
                               {repo.source_type === 'github' && (
-                                <Tooltip content="在浏览器中打开 GitHub">
+                                <Tooltip content="在GitHub中查看">
                                   <button onClick={(e) => { e.stopPropagation(); openUrl(`https://github.com/${repo.name}`).catch(console.error); }} className="p-1.5 text-gray-400 hover:text-gray-800 hover:bg-gray-100 rounded-md transition-colors cursor-pointer">
                                     <GithubIcon className="w-4 h-4" />
                                   </button>
@@ -2458,7 +2458,7 @@ const SEARCH_SCOPE_STORAGE_KEY = 'skillhub_last_search_scope';
                                   <Copy className="w-4 h-4" />
                                 </button>
                               </Tooltip>
-                              <Tooltip content="在浏览器打开 GitHub">
+                              <Tooltip content="在GitHub中查看">
                                 <button
                                   onClick={() => openUrl(repo.html_url).catch(console.error)}
                                   className="p-1.5 text-gray-400 hover:text-gray-800 hover:bg-gray-100 rounded-md transition-colors cursor-pointer"

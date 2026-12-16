@@ -1,5 +1,4 @@
 import { useState, useEffect, useMemo } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -10,7 +9,6 @@ import {
   Plus,
   Loader2,
   ExternalLink,
-  Languages,
   AlertCircle,
   RefreshCw,
   FileText,
@@ -21,6 +19,17 @@ import {
 } from 'lucide-react';
 import type { PromptSourceId, RemotePromptItem } from '../../types/resourceHub';
 import { showToast } from '../ui/Toast';
+import { GithubIcon } from '../search/SearchModal';
+import {
+  TranslationToolbar,
+  getTranslationLangOption,
+  useDocumentTranslation,
+} from '../ui/TranslationToolbar';
+import {
+  getMarkdownLinkTitle,
+  handleMarkdownLinkClick,
+  MarkdownLinkContext,
+} from '../../utils/markdownLink';
 
 interface RemotePromptDetailViewProps {
   item: RemotePromptItem;
@@ -77,37 +86,6 @@ function extractPromptVariables(text: string): string[] {
 }
 
 /**
- * 对长文本按段落拆块分段翻译，避免单次请求被免费翻译接口截断
- */
-async function translateLongTextToZh(text: string): Promise<string> {
-  const paragraphs = text.split(/\n{2,}/);
-  const chunks: string[] = [];
-  let buf = '';
-
-  for (const para of paragraphs) {
-    if (!buf) {
-      buf = para;
-    } else if (buf.length + para.length + 2 <= 1100) {
-      buf += '\n\n' + para;
-    } else {
-      chunks.push(buf);
-      buf = para;
-    }
-  }
-  if (buf) chunks.push(buf);
-
-  const translatedChunks: string[] = [];
-  for (const chunk of chunks) {
-    const res = await invoke<string>('translate_text', {
-      text: chunk,
-      targetLang: 'zh-CN',
-    });
-    translatedChunks.push(res);
-  }
-  return translatedChunks.join('\n\n');
-}
-
-/**
  * 远程开源提示词全宽预览与入库详情页（对标 RemoteSkillDetailView）
  */
 export function RemotePromptDetailView({
@@ -127,13 +105,11 @@ export function RemotePromptDetailView({
   );
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  // 内容版本切换：primary(主版本) | alt(双语备选版，如 AiShort 英文原版) | translated(即时中文译文)
-  const [contentVariant, setContentVariant] = useState<'primary' | 'alt' | 'translated'>('primary');
+  // 官方双语版本切换：primary(主版本) | alt(双语备选版，如 AiShort 英文原版)
+  const [contentVariant, setContentVariant] = useState<'primary' | 'alt'>('primary');
   const [viewMode, setViewMode] = useState<'rendered' | 'raw'>(
     item.source === 'fabric' || item.source === 'langgpt' ? 'rendered' : 'raw'
   );
-  const [translatedContent, setTranslatedContent] = useState<string | null>(null);
-  const [translating, setTranslating] = useState(false);
   const [copied, setCopied] = useState(false);
   const [removing, setRemoving] = useState(false);
 
@@ -158,7 +134,6 @@ export function RemotePromptDetailView({
 
   useEffect(() => {
     setContentVariant('primary');
-    setTranslatedContent(null);
     setViewMode(item.source === 'fabric' || item.source === 'langgpt' ? 'rendered' : 'raw');
     if (item.needsContentFetch && !item.content) {
       loadRemoteBody(false);
@@ -170,19 +145,32 @@ export function RemotePromptDetailView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item.id]);
 
-  // 当前展示与复制/入库对应的正文内容
-  const activeContent = useMemo(() => {
-    if (contentVariant === 'translated' && translatedContent) {
-      return translatedContent;
-    }
+  // 当前基础原文（支持在官方双语版本间切换）
+  const baseContent = useMemo(() => {
     if (contentVariant === 'alt' && item.contentAlt) {
       return item.contentAlt;
     }
     return loadedContent;
-  }, [contentVariant, translatedContent, item.contentAlt, loadedContent]);
+  }, [contentVariant, item.contentAlt, loadedContent]);
 
-  const hasChinesePrimary = /[\u4e00-\u9fa5]/.test(loadedContent);
-  const canTranslatePrimary = Boolean(loadedContent.trim()) && !hasChinesePrimary;
+  // 统一顶部翻译工具栏状态（同步翻译正文与简介，支持多语种、停止与一键查看原文）
+  const {
+    selectedLang,
+    activeLang,
+    cachedLangs,
+    isTranslating,
+    displayedText: activeContent,
+    displayedSecondaryText: displayedDescription,
+    handleSelectLang,
+    handleTranslate,
+    handleStop: handleStopTranslate,
+    handleRestoreOriginal,
+  } = useDocumentTranslation({
+    sourceText: baseContent,
+    secondaryText: item.description || '',
+    resetKey: `${item.id}::${contentVariant}`,
+  });
+
   const detectedVars = useMemo(() => extractPromptVariables(activeContent), [activeContent]);
   const sourceMeta = SOURCE_META[item.source] || SOURCE_META.curated;
 
@@ -195,24 +183,6 @@ export function RemotePromptDetailView({
       setTimeout(() => setCopied(false), 1800);
     } catch {
       showToast('复制失败', 'error');
-    }
-  };
-
-  const handleTranslate = async () => {
-    if (!loadedContent || translating) return;
-    if (translatedContent) {
-      setContentVariant('translated');
-      return;
-    }
-    setTranslating(true);
-    try {
-      const zh = await translateLongTextToZh(loadedContent);
-      setTranslatedContent(zh);
-      setContentVariant('translated');
-    } catch (err) {
-      showToast(`翻译失败: ${err}`, 'error');
-    } finally {
-      setTranslating(false);
     }
   };
 
@@ -238,12 +208,11 @@ export function RemotePromptDetailView({
     }
   };
 
-  const installBtnText =
-    contentVariant === 'translated'
-      ? '存入中文译文'
-      : contentVariant === 'alt' && item.contentAltLabel
-      ? `存入${item.contentAltLabel}`
-      : '添加到提示词库';
+  const installBtnText = activeLang
+    ? `存入${getTranslationLangOption(activeLang).name}译文`
+    : contentVariant === 'alt' && item.contentAltLabel
+    ? `存入${item.contentAltLabel}`
+    : '添加到提示词库';
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-white">
@@ -265,14 +234,30 @@ export function RemotePromptDetailView({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {!loadingContent && (baseContent.trim() || item.description?.trim()) && (
+            <TranslationToolbar
+              selectedLang={selectedLang}
+              activeLang={activeLang}
+              cachedLangs={cachedLangs}
+              isTranslating={isTranslating}
+              onSelectLang={handleSelectLang}
+              onTranslate={handleTranslate}
+              onStop={handleStopTranslate}
+              onRestoreOriginal={handleRestoreOriginal}
+            />
+          )}
           {item.sourceUrl && (
             <button
               type="button"
               onClick={() => openUrl(item.sourceUrl!).catch(console.error)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[12px] font-medium text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[12px] font-medium text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer"
             >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span>查看原出处</span>
+              {item.sourceUrl.includes('github.com') ? (
+                <GithubIcon className="w-3.5 h-3.5" />
+              ) : (
+                <ExternalLink className="w-3.5 h-3.5" />
+              )}
+              <span>{item.sourceUrl.includes('github.com') ? '在 GitHub 查看' : '查看原出处'}</span>
             </button>
           )}
         </div>
@@ -323,7 +308,7 @@ export function RemotePromptDetailView({
 
                   {item.description && (
                     <p className="mt-2.5 text-[13px] text-[var(--foreground)]/80 leading-relaxed">
-                      {item.description}
+                      {displayedDescription || item.description}
                     </p>
                   )}
                 </div>
@@ -434,53 +419,7 @@ export function RemotePromptDetailView({
                     </div>
                   )}
 
-                  {/* 英文提示词即时翻译切换 */}
-                  {canTranslatePrimary && !item.contentAlt && (
-                    <>
-                      {translatedContent ? (
-                        <div className="inline-flex p-0.5 rounded-lg bg-black/[0.05] text-[11.5px]">
-                          <button
-                            type="button"
-                            onClick={() => setContentVariant('translated')}
-                            className={`px-2.5 py-1 rounded-md font-medium transition-all cursor-pointer ${
-                              contentVariant === 'translated'
-                                ? 'bg-white text-[var(--foreground)] shadow-2xs'
-                                : 'text-[var(--color-muted)] hover:text-[var(--foreground)]'
-                            }`}
-                          >
-                            中文译文
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setContentVariant('primary')}
-                            className={`px-2.5 py-1 rounded-md font-medium transition-all cursor-pointer ${
-                              contentVariant === 'primary'
-                                ? 'bg-white text-[var(--foreground)] shadow-2xs'
-                                : 'text-[var(--color-muted)] hover:text-[var(--foreground)]'
-                            }`}
-                          >
-                            英文原文
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={translating || loadingContent}
-                          onClick={handleTranslate}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium bg-white border border-black/[0.09] hover:border-[var(--color-primary)]/40 text-[var(--foreground)] hover:text-[var(--color-primary)] transition-colors cursor-pointer disabled:opacity-50"
-                        >
-                          {translating ? (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <Languages className="w-3 h-3" />
-                          )}
-                          <span>{translating ? '翻译中...' : '翻译为中文'}</span>
-                        </button>
-                      )}
-                    </>
-                  )}
-
-                  {!item.contentAlt && !canTranslatePrimary && (
+                  {!item.contentAlt && (
                     <span className="text-[12px] font-medium text-[var(--color-muted)]">
                       提示词正文
                     </span>
@@ -537,14 +476,43 @@ export function RemotePromptDetailView({
                   </button>
                 </div>
               ) : viewMode === 'raw' ? (
-                <pre className="p-5 text-[12.5px] leading-relaxed font-mono text-[var(--foreground)]/90 whitespace-pre-wrap break-words bg-white selection:bg-blue-100">
+                <pre
+                  key={activeLang || 'original'}
+                  className="p-5 text-[12.5px] leading-relaxed font-mono text-[var(--foreground)]/90 whitespace-pre-wrap break-words bg-white selection:bg-blue-100"
+                >
                   {activeContent}
                 </pre>
-              ) : (
-                <div className="p-5 prose prose-sm max-w-none text-[13px] leading-relaxed text-[var(--foreground)]/90 prose-headings:font-semibold prose-headings:text-[var(--foreground)] prose-code:text-[12px] prose-pre:bg-[#F7F7F9] prose-pre:text-[var(--foreground)]">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeContent}</ReactMarkdown>
-                </div>
-              )}
+              ) : (() => {
+                const linkCtx: MarkdownLinkContext = {
+                  remoteBaseUrl: item.sourceUrl || undefined,
+                };
+                return (
+                  <div
+                    key={activeLang || 'original'}
+                    className="p-5 prose prose-sm max-w-none text-[13px] leading-relaxed text-[var(--foreground)]/90 prose-headings:font-semibold prose-headings:text-[var(--foreground)] prose-code:text-[12px] prose-pre:bg-[#F7F7F9] prose-pre:text-[var(--foreground)]"
+                  >
+                    <ReactMarkdown
+                      remarkPlugins={[remarkGfm]}
+                      components={{
+                        a: ({ href, children, ...props }) => (
+                          <a
+                            {...props}
+                            href={href}
+                            title={getMarkdownLinkTitle(href, linkCtx)}
+                            onClick={(e) => {
+                              void handleMarkdownLinkClick(e, href, linkCtx);
+                            }}
+                          >
+                            {children}
+                          </a>
+                        ),
+                      }}
+                    >
+                      {activeContent}
+                    </ReactMarkdown>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* 右侧：属性、变量与使用说明 */}

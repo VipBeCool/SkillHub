@@ -1,11 +1,12 @@
 import { useState, useEffect, useRef } from "react";
-import { X, RefreshCw, User, GitFork, Coffee, MessageSquare, Mail, Download, ArrowRight, Star } from "lucide-react";
+import { X, RefreshCw, User, GitFork, Coffee, MessageSquare, Mail, Download, Star } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import { check, Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
 import { Tooltip } from "./Tooltip";
+import { GithubIcon } from "../search/SearchModal";
 import logo from "../../assets/logo.png";
 import {
   CollapsibleChangelogBox,
@@ -31,13 +32,6 @@ const WechatIcon = ({ className }: { className?: string }) => (
 const QQIcon = ({ className }: { className?: string }) => (
   <svg className={className} viewBox="0 0 24 24" fill="currentColor">
     <path d="M17.5359 12.5144L16.8402 10.7175C16.8408 10.6968 16.8494 10.3429 16.8494 10.1604C16.8494 7.08792 15.448 4.0003 12.0012 4C8.55459 4.0003 7.15292 7.08792 7.15292 10.1604C7.15292 10.3429 7.16151 10.6968 7.16209 10.7175L6.4667 12.5144C6.27608 13.0285 6.08776 13.564 5.94988 14.0232C5.29262 16.2126 5.50559 17.1186 5.66783 17.139C6.01581 17.1823 7.02221 15.4908 7.02221 15.4908C7.02221 16.4704 7.5095 17.7487 8.56405 18.6719C8.16963 18.7976 7.68635 18.9911 7.37564 19.2284C7.09645 19.442 7.13142 19.6594 7.18158 19.7473C7.40258 20.1329 10.9713 19.9935 12.0017 19.8733C13.0319 19.9935 16.6009 20.1329 16.8216 19.7473C16.872 19.6594 16.9067 19.442 16.6275 19.2284C16.3168 18.9911 15.8333 18.7976 15.4386 18.6716C16.4928 17.7487 16.9801 16.4704 16.9801 15.4908C16.9801 15.4908 17.9868 17.1823 18.3348 17.139C18.4967 17.1186 18.7131 16.2108 18.0524 14.0232C17.9125 13.56 17.7265 13.0285 17.5359 12.5144ZM18.5574 20.7407C18.1843 21.3926 17.7237 21.6334 17.1187 21.7981C16.8792 21.8633 16.621 21.9056 16.325 21.936C15.8844 21.9814 15.3392 22.001 14.712 22C13.786 21.9985 12.693 21.9491 12.0017 21.884C11.3103 21.9491 10.2173 21.9985 9.29129 22C8.66414 22.001 8.11889 21.9814 7.67832 21.936C7.38236 21.9056 7.12409 21.8633 6.88467 21.7981C6.27994 21.6335 5.81954 21.393 5.44496 20.7393C5.15165 20.2258 5.07747 19.6406 5.20612 19.0866C4.61376 18.9546 4.20483 18.6045 3.92733 18.1757C3.77911 17.9466 3.68408 17.7127 3.61845 17.4663C3.53001 17.1344 3.49486 16.7666 3.50184 16.3601C3.51532 15.5749 3.68902 14.5984 4.03435 13.4481C4.17427 12.9821 4.3614 12.4396 4.6015 11.7926L5.15467 10.3632C5.1536 10.287 5.15292 10.2154 5.15292 10.1604C5.15292 5.6047 7.58875 2.00038 12.0013 2C16.4138 2.00038 18.8494 5.60454 18.8494 10.1604C18.8494 10.2154 18.8487 10.2869 18.8477 10.3631L19.401 11.7923L19.4112 11.8191C19.636 12.4254 19.8242 12.9722 19.967 13.445C20.3145 14.5956 20.4889 15.5735 20.5018 16.361C20.5085 16.768 20.4728 17.1365 20.3837 17.4689C20.3178 17.7148 20.2226 17.9483 20.0746 18.1768C19.7976 18.6041 19.3905 18.9532 18.7974 19.0862C18.9266 19.6411 18.8523 20.2274 18.5574 20.7407Z" />
-  </svg>
-);
-
-// GitHub 线性图标（用于去点 Star 按钮）
-const GithubIcon = ({ className }: { className?: string }) => (
-  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.24c3-.3 6-1.5 6-6.76a5.5 5.5 0 0 0-1.5-3.8 5.1 5.1 0 0 0-.1-3.8s-1.2-.4-3.9 1.4a13.4 13.4 0 0 0-7 0C6.3 2.4 5.1 2.8 5.1 2.8a5.1 5.1 0 0 0-.1 3.8 5.5 5.5 0 0 0-1.5 3.8c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22" />
   </svg>
 );
 
@@ -185,10 +179,13 @@ export function AboutDialog({ isOpen, onClose, onOpenCommunity }: AboutDialogPro
     } catch {}
   };
 
-  // 带超时熔断的更新检测函数（默认 8 秒）
-  const checkWithTimeout = async (timeoutMs = 8000) => {
+  // 带超时熔断的更新检测函数（默认 12 秒，单端点 5 秒，附带防缓存请求头）
+  const checkWithTimeout = async (timeoutMs = 12000) => {
     return Promise.race([
-      check(),
+      check({
+        timeout: 5000,
+        headers: { "Cache-Control": "no-cache", Pragma: "no-cache" },
+      }),
       new Promise<null>((_, reject) =>
         setTimeout(() => reject(new Error("Timeout")), timeoutMs)
       ),
@@ -202,7 +199,7 @@ export function AboutDialog({ isOpen, onClose, onOpenCommunity }: AboutDialogPro
     setShowFallbackDownload(false);
     setStatusMessage("正在检查更新...");
     try {
-      const result = await checkWithTimeout(8000);
+      const result = await checkWithTimeout(12000);
       if (result?.available) {
         setUpdate(result);
         setStatusMessage(`发现新版本 v${result.version}`);
@@ -273,7 +270,7 @@ export function AboutDialog({ isOpen, onClose, onOpenCommunity }: AboutDialogPro
         />
         
         <div 
-          className="relative modal-glass rounded-xl w-[460px] max-w-[92vw] max-h-[90vh] overflow-y-auto hover-scroll flex flex-col items-center pt-8 pb-6 px-8 animate-in zoom-in-95 duration-200 text-[var(--foreground)]"
+          className={`relative modal-glass rounded-xl w-[460px] max-w-[92vw] max-h-[90vh] overflow-y-auto hover-scroll flex flex-col items-center ${update ? "pt-6 pb-5" : "pt-8 pb-6"} px-8 animate-in zoom-in-95 duration-200 text-[var(--foreground)]`}
           onClick={(e) => e.stopPropagation()}
         >
           <button 
@@ -283,16 +280,16 @@ export function AboutDialog({ isOpen, onClose, onOpenCommunity }: AboutDialogPro
             <X className="w-4 h-4" />
           </button>
 
-          <div className="mb-3">
+          <div className="mb-3 shrink-0">
             <img src={logo} alt="SkillHub Logo" className="w-20 h-20 object-contain drop-shadow-sm" />
           </div>
           
-          <h2 className="text-[24px] font-bold mb-1 tracking-tight">SkillHub</h2>
-          <p className="text-[13px] text-[var(--color-muted)] mb-2.5 font-normal">
+          <h2 className="text-[24px] font-bold mb-1 tracking-tight shrink-0">SkillHub</h2>
+          <p className="text-[13px] text-[var(--color-muted)] mb-2.5 font-normal shrink-0">
             跨平台 AI 技能与提示词桌面管理工具
           </p>
 
-          <div className={`flex items-center gap-2 ${update ? 'mb-3.5' : 'mb-6'}`}>
+          <div className={`flex items-center gap-2 shrink-0 ${update ? 'mb-3.5' : 'mb-6'}`}>
             <span className="text-[11px] text-black/45 dark:text-white/45 font-mono tracking-wide px-2 py-0.5 rounded-full bg-black/[0.04] dark:bg-white/[0.06]">
               v{appVersion}
             </span>
@@ -360,21 +357,15 @@ export function AboutDialog({ isOpen, onClose, onOpenCommunity }: AboutDialogPro
               isExpanded={isNotesExpanded}
               onToggleExpand={() => setIsNotesExpanded((v) => !v)}
               onOpenModal={() => setIsChangelogModalOpen(true)}
-              collapsedMaxHeightClass="max-h-[78px]"
+              collapsedMaxHeightClass="max-h-[84px]"
               expandedMaxHeightClass="max-h-[240px]"
-              className="w-full mb-5 border-blue-500/20 animate-in fade-in slide-in-from-top-2 duration-200"
+              className="w-full mb-4 border-blue-500/20 animate-in fade-in slide-in-from-top-2 duration-200"
               headerExtra={
-                <>
-                  <span className="inline-flex items-center gap-1 text-[10.5px] font-mono text-[var(--color-muted)]">
-                    <ArrowRight className="w-2.5 h-2.5 opacity-60" />
-                    <span>v{update.version.replace(/^v/i, '')}</span>
+                releaseDate ? (
+                  <span className="text-[10.5px] text-[var(--color-muted)]">
+                    · {releaseDate}
                   </span>
-                  {releaseDate && (
-                    <span className="text-[10.5px] text-[var(--color-muted)] hidden sm:inline">
-                      · {releaseDate}
-                    </span>
-                  )}
-                </>
+                ) : undefined
               }
               footerSlot={
                 <div className="px-3.5 py-2.5 border-t border-black/[0.05] dark:border-white/[0.06] bg-black/[0.015] dark:bg-white/[0.02] flex items-center justify-between gap-2">
@@ -382,7 +373,7 @@ export function AboutDialog({ isOpen, onClose, onOpenCommunity }: AboutDialogPro
                     <div className="w-full space-y-1.5">
                       <div className="w-full bg-black/[0.06] dark:bg-white/[0.1] rounded-full h-1.5 overflow-hidden">
                         <div
-                          className="h-full bg-gradient-to-r from-blue-500 to-cyan-500 rounded-full transition-all duration-300"
+                          className="h-full bg-blue-500 rounded-full transition-all duration-300"
                           style={{ width: `${progress}%` }}
                         />
                       </div>
@@ -411,7 +402,7 @@ export function AboutDialog({ isOpen, onClose, onOpenCommunity }: AboutDialogPro
             />
           )}
 
-          <div className={`grid grid-cols-3 gap-2.5 w-full ${showStarBanner ? "mb-3" : "mb-5"}`}>
+          <div className={`shrink-0 grid grid-cols-3 gap-2.5 w-full ${showStarBanner ? "mb-3" : "mb-5"}`}>
             <AboutCard
               icon={<User className="w-4 h-4" strokeWidth={1.75} />}
               title="作者"
@@ -511,7 +502,7 @@ export function AboutDialog({ isOpen, onClose, onOpenCommunity }: AboutDialogPro
           </div>
 
           {showStarBanner && (
-            <div className="w-full mb-4 px-3 py-2 rounded-xl border border-amber-200/75 dark:border-amber-400/20 bg-gradient-to-r from-amber-50/85 via-orange-50/45 to-amber-50/75 dark:from-amber-500/[0.09] dark:via-orange-500/[0.05] dark:to-amber-500/[0.08] flex items-center gap-2 group/star">
+            <div className="shrink-0 w-full mb-4 px-3 py-2 rounded-xl border border-amber-200/75 dark:border-amber-400/20 bg-gradient-to-r from-amber-50/85 via-orange-50/45 to-amber-50/75 dark:from-amber-500/[0.09] dark:via-orange-500/[0.05] dark:to-amber-500/[0.08] flex items-center gap-2 group/star">
               <div className="relative flex items-center justify-center w-5 h-5 shrink-0">
                 <span className="absolute inset-0 rounded-full bg-amber-400/35 blur-[3px] pointer-events-none animate-star-halo" />
                 <Star className="w-4 h-4 fill-amber-400 text-amber-500 animate-star-twinkle group-hover/star:scale-115 transition-transform relative z-10" />
@@ -540,12 +531,12 @@ export function AboutDialog({ isOpen, onClose, onOpenCommunity }: AboutDialogPro
 
           <button 
             onClick={onClose}
-            className="w-full py-2.5 bg-blue-500 hover:bg-blue-600 active:bg-blue-700 text-white text-[14px] font-medium rounded-lg transition-colors mb-4 shadow-sm"
+            className="shrink-0 w-full py-2.5 bg-blue-500 hover:bg-blue-600 active:bg-blue-700 text-white text-[14px] font-medium rounded-lg transition-colors mb-4 shadow-sm"
           >
             确认
           </button>
 
-          <div className="text-[11px] text-black/20 dark:text-white/20 tracking-widest font-medium">
+          <div className="shrink-0 text-[11px] text-black/20 dark:text-white/20 tracking-widest font-medium">
             Copyright © 2024-2026 SkillHub
           </div>
         </div>

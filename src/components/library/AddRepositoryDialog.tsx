@@ -1,14 +1,16 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Globe, X, HardDrive, Link as LinkIcon, Copy, FileOutput, AlertTriangle } from "lucide-react";
+import { Globe, X, HardDrive, Link as LinkIcon, Copy, FileOutput, AlertTriangle, Store, ChevronRight, ArrowUpRight, ArrowLeft } from "lucide-react";
 import { Tooltip } from '../ui/Tooltip';
 import { showToast } from "../ui/Toast";
+import { GithubIcon } from "../search/SearchModal";
 
 interface AddRepositoryDialogProps {
   isOpen: boolean;
   onClose: () => void;
   onSuccess: () => void;
+  onOpenResourceHub?: () => void;
   onCloningStart?: (path: string, name: string) => void;
   onCloningSuccess?: (path: string) => void;
   onCloningError?: (path: string, err: any) => void;
@@ -65,10 +67,22 @@ export function sanitizeGitUrl(input: string): { url: string; repoName: string }
   return { url: clean, repoName: repoName || "repo" };
 }
 
+function computePreviewFolderName(baseName: string, existingNames?: string[]): string {
+  if (!baseName) return "repo";
+  const existingSet = new Set((existingNames || []).map(n => n.toLowerCase()));
+  if (!existingSet.has(baseName.toLowerCase())) return baseName;
+  let counter = 1;
+  while (existingSet.has(`${baseName}-${counter}`.toLowerCase())) {
+    counter += 1;
+  }
+  return `${baseName}-${counter}`;
+}
+
 export function AddRepositoryDialog({
   isOpen,
   onClose,
   onSuccess,
+  onOpenResourceHub,
   onCloningStart,
   onCloningSuccess,
   onCloningError,
@@ -111,6 +125,7 @@ export function AddRepositoryDialog({
     githubRepoName &&
     existingRepoNames?.some(n => n.toLowerCase() === githubRepoName.toLowerCase())
   );
+  const previewGithubFolderName = computePreviewFolderName(githubRepoName || "repo", existingRepoNames);
 
   useEffect(() => {
     if (isOpen) {
@@ -137,6 +152,18 @@ export function AddRepositoryDialog({
       }
     }
   }, [isOpen, defaultTab, defaultTargetDir]);
+
+  // 支持按 Esc 快捷关闭弹窗（提交克隆/导入过程中暂不中断）
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !loading) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isOpen, loading, onClose]);
 
   if (!isOpen) return null;
 
@@ -196,14 +223,20 @@ export function AddRepositoryDialog({
         setOnlineUrl(""); setOnlineName(""); setUrlAutoNamed(false);
         setTimeout(() => setStep("select"), 300);
       } else {
-        // GitHub 克隆：使用自动清洗规范化后的 URL 与仓库名
+        // GitHub 克隆：先经后端校验是否同一仓库重复克隆，跨仓库撞名时自动追加 -1 / -2 后缀
         const { url: cloneUrl, repoName } = sanitizeGitUrl(githubUrl);
-        const finalTargetDir = `${githubTargetDir}/${repoName}`.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
         const targetSourceDirId = defaultSourceDirId || "";
+        const resolvedFolderName = await invoke<string>("resolve_github_clone_target", {
+          url: cloneUrl,
+          workspaceDir: githubTargetDir,
+          repoName,
+          sourceDirId: targetSourceDirId,
+        });
+        const finalTargetDir = `${githubTargetDir}/${resolvedFolderName}`.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
 
         // 1. 触发主界面卡片 loading 状态
-        onCloningStart?.(finalTargetDir, repoName);
-        showToast(`正在拉取「${repoName}」...`);
+        onCloningStart?.(finalTargetDir, resolvedFolderName);
+        showToast(`正在拉取「${resolvedFolderName}」...`);
 
         // 2. 立即关闭弹窗并重置状态，不阻塞用户操作
         onClose();
@@ -218,7 +251,7 @@ export function AddRepositoryDialog({
           sourceDirId: targetSourceDirId,
         }).then(() => {
           onCloningSuccess?.(finalTargetDir);
-          showToast(`已成功拉取技能库: ${repoName}`, 'success');
+          showToast(`已成功拉取技能库: ${resolvedFolderName}`, 'success');
           onSuccess();
         }).catch(err => {
           onCloningError?.(finalTargetDir, err);
@@ -228,7 +261,8 @@ export function AddRepositoryDialog({
         return;
       }
     } catch (err) {
-      showToast(`导入出错: ${err}`, 'error');
+      const errMsg = String(err);
+      showToast(errMsg.includes("仓库") ? errMsg : `导入出错: ${errMsg}`, 'error');
       console.error(err);
       setLoading(false);
     }
@@ -239,7 +273,7 @@ export function AddRepositoryDialog({
     loading ||
     (tab === "local" && (!localPath || isLocalDuplicate)) ||
     (tab === "local" && (strategy === "copy" || strategy === "move") && !localTargetDir) ||
-    (tab === "github" && (!githubUrl || !githubTargetDir || isGithubDuplicate)) ||
+    (tab === "github" && (!githubUrl || !githubTargetDir)) ||
     (tab === "online" && !onlineUrl);
 
   const titleMap = {
@@ -247,18 +281,63 @@ export function AddRepositoryDialog({
     form: tab === "local" ? "导入本地技能" : tab === "github" ? "克隆 GitHub 技能库" : "收藏线上技能",
   };
 
+  const manualImportOptions: Array<{
+    type: "github" | "local" | "online";
+    title: string;
+    description: string;
+    icon: React.ReactNode;
+  }> = [
+    {
+      type: "github",
+      title: "克隆 GitHub 技能库",
+      description: "输入 GitHub 仓库链接，后台自动克隆并提取可用技能",
+      icon: <GithubIcon className="w-[18px] h-[18px]" />,
+    },
+    {
+      type: "local",
+      title: "导入本地技能",
+      description: "选择本地文件夹，自动扫描单个技能或技能包",
+      icon: <HardDrive className="w-[18px] h-[18px]" />,
+    },
+    {
+      type: "online",
+      title: "收藏线上地址",
+      description: "保存任意公开链接，零磁盘占用，随时生成引用提示词",
+      icon: <Globe className="w-[18px] h-[18px]" />,
+    },
+  ];
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div className="absolute inset-0 modal-backdrop transition-opacity" onClick={onClose} />
-      <div className="modal-glass rounded-2xl w-full max-w-md overflow-hidden flex flex-col relative transition-all duration-300">
+      <div className="modal-glass rounded-2xl w-full max-w-[440px] overflow-hidden flex flex-col relative transition-all duration-300">
         
         {/* Header */}
-        <div className="px-6 py-4 border-b border-[var(--color-border)] flex items-center justify-between relative">
-          <h2 className="text-lg font-medium text-[var(--foreground)] flex-1 text-left">
-            {titleMap[step]}
-          </h2>
-          <button onClick={onClose} className={`p-1.5 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors ${step === "form" ? 'absolute right-4' : ''}`}>
-            <X className="w-5 h-5" />
+        <div className="px-5 py-3.5 border-b border-[var(--color-border)] flex items-center justify-between gap-2 relative">
+          <div className="flex items-center gap-1.5 flex-1 min-w-0">
+            {step === "form" && (
+              <Tooltip content="返回上一步" side="bottom">
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => setStep("select")}
+                  aria-label="返回上一步"
+                  className="-ml-1.5 p-1.5 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 disabled:opacity-40 transition-colors cursor-pointer shrink-0"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+              </Tooltip>
+            )}
+            <h2 className="text-[15px] font-semibold text-[var(--foreground)] truncate">
+              {titleMap[step]}
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
           </button>
         </div>
 
@@ -268,55 +347,59 @@ export function AddRepositoryDialog({
           {/* Step 1: Selection View */}
           {step === "select" && (
             <div className="p-4 space-y-2 animate-in fade-in slide-in-from-bottom-4 duration-300">
-              {/* GitHub 克隆 */}
-              <button 
-                onClick={() => handleSelectType("github")}
-                className="w-full text-left group flex items-start p-3 bg-transparent hover:bg-black/[0.02] dark:hover:bg-white/[0.02] rounded-xl transition-all border border-transparent hover:border-black/5 dark:hover:border-white/10"
-              >
-                <div className="w-10 h-10 rounded-xl bg-blue-500/10 flex items-center justify-center shrink-0 transition-transform duration-300 group-hover:scale-105 group-hover:shadow-sm group-hover:shadow-blue-500/20">
-                  <svg className="w-5 h-5 text-blue-600 dark:text-blue-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.24c3-.3 6-1.5 6-6.76a5.5 5.5 0 0 0-1.5-3.8 5.1 5.1 0 0 0-.1-3.8s-1.2-.4-3.9 1.4a13.4 13.4 0 0 0-7 0C6.3 2.4 5.1 2.8 5.1 2.8a5.1 5.1 0 0 0-.1 3.8 5.5 5.5 0 0 0-1.5 3.8c0 5.2 3 6.4 6 6.76a4.8 4.8 0 0 0-1 3.24v4" />
-                  </svg>
-                </div>
-                <div className="ml-3.5 flex-1">
-                  <h3 className="text-sm font-medium text-[var(--foreground)] group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">克隆 GitHub 技能库</h3>
-                  <p className="text-xs text-[var(--color-muted)] mt-1 leading-relaxed">
-                    输入 GitHub 仓库链接，后台将自动克隆并提取仓库内所有可用技能到本地。
-                  </p>
-                </div>
-              </button>
+              {onOpenResourceHub && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenResourceHub();
+                    }}
+                    className="w-full text-left group flex items-center gap-3.5 px-3.5 py-3 rounded-xl bg-blue-500/[0.045] hover:bg-blue-500/[0.085] border border-blue-500/15 hover:border-blue-500/30 transition-all cursor-pointer"
+                  >
+                    <div className="w-9 h-9 rounded-lg bg-blue-500/12 text-blue-600 flex items-center justify-center shrink-0">
+                      <Store className="w-[18px] h-[18px]" />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <h3 className="text-[13.5px] font-semibold text-[var(--foreground)] group-hover:text-blue-600 transition-colors">
+                        前往资源社区
+                      </h3>
+                      <p className="text-[11.5px] text-[var(--color-muted)] mt-0.5 leading-snug">
+                        浏览精选技能、热门榜单与订阅仓库，一键安装到本地
+                      </p>
+                    </div>
+                    <ArrowUpRight className="w-4 h-4 text-blue-500/70 group-hover:text-blue-600 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all shrink-0" />
+                  </button>
 
-              {/* 本地导入 */}
-              <button 
-                onClick={() => handleSelectType("local")}
-                className="w-full text-left group flex items-start p-3 bg-transparent hover:bg-black/[0.02] dark:hover:bg-white/[0.02] rounded-xl transition-all border border-transparent hover:border-black/5 dark:hover:border-white/10"
-              >
-                <div className="w-10 h-10 rounded-xl bg-purple-500/10 flex items-center justify-center shrink-0 transition-transform duration-300 group-hover:scale-105 group-hover:shadow-sm group-hover:shadow-purple-500/20">
-                  <HardDrive className="w-5 h-5 text-purple-600 dark:text-purple-400" />
-                </div>
-                <div className="ml-3.5 flex-1">
-                  <h3 className="text-sm font-medium text-[var(--foreground)] group-hover:text-purple-600 dark:group-hover:text-purple-400 transition-colors">导入本地技能</h3>
-                  <p className="text-xs text-[var(--color-muted)] mt-1 leading-relaxed">
-                    选择一个本地文件夹，支持单项技能或包含多个子技能的根目录，系统会自动扫描并提取。
-                  </p>
-                </div>
-              </button>
+                  <div className="px-1 pt-2 pb-0.5 text-[11px] font-medium text-[var(--color-muted)]">
+                    手动导入
+                  </div>
+                </>
+              )}
 
-              {/* 线上地址收藏 */}
-              <button 
-                onClick={() => handleSelectType("online")}
-                className="w-full text-left group flex items-start p-3 bg-transparent hover:bg-black/[0.02] dark:hover:bg-white/[0.02] rounded-xl transition-all border border-transparent hover:border-black/5 dark:hover:border-white/10"
-              >
-                <div className="w-10 h-10 rounded-xl bg-emerald-500/10 flex items-center justify-center shrink-0 transition-transform duration-300 group-hover:scale-105 group-hover:shadow-sm group-hover:shadow-emerald-500/20">
-                  <Globe className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
-                </div>
-                <div className="ml-3.5 flex-1">
-                  <h3 className="text-sm font-medium text-[var(--foreground)] group-hover:text-emerald-600 dark:group-hover:text-emerald-400 transition-colors">收藏线上地址</h3>
-                  <p className="text-xs text-[var(--color-muted)] mt-1 leading-relaxed">
-                    保存任意公开链接（GitHub 文件/目录/仓库等），零磁盘占用，随时生成引用提示词。
-                  </p>
-                </div>
-              </button>
+              <div className="space-y-1.5">
+                {manualImportOptions.map((opt) => (
+                  <button
+                    key={opt.type}
+                    type="button"
+                    onClick={() => handleSelectType(opt.type)}
+                    className="w-full text-left group flex items-center gap-3.5 px-3.5 py-2.5 rounded-xl bg-black/[0.02] hover:bg-blue-500/[0.045] border border-black/[0.06] hover:border-blue-500/25 transition-all cursor-pointer"
+                  >
+                    <div className="w-9 h-9 rounded-lg bg-black/[0.045] text-[var(--foreground)]/75 group-hover:bg-blue-500/10 group-hover:text-blue-600 flex items-center justify-center shrink-0 transition-colors">
+                      {opt.icon}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <h3 className="text-[13.5px] font-semibold text-[var(--foreground)] group-hover:text-blue-600 transition-colors">
+                        {opt.title}
+                      </h3>
+                      <p className="text-[11.5px] text-[var(--color-muted)] mt-0.5 leading-snug">
+                        {opt.description}
+                      </p>
+                    </div>
+                    <ChevronRight className="w-4 h-4 text-black/25 group-hover:text-blue-500 group-hover:translate-x-0.5 transition-all shrink-0" />
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
@@ -448,14 +531,12 @@ export function AddRepositoryDialog({
 
                   {githubUrl && githubTargetDir && (
                     <div className="mt-1 p-2.5 bg-blue-50/80 rounded-lg border border-blue-100 flex items-start space-x-2.5 animate-in fade-in zoom-in-95 duration-200">
-                      <svg className="w-4 h-4 text-blue-500 mt-0.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.24c3-.3 6-1.5 6-6.76a5.5 5.5 0 0 0-1.5-3.8 5.1 5.1 0 0 0-.1-3.8s-1.2-.4-3.9 1.4a13.4 13.4 0 0 0-7 0C6.3 2.4 5.1 2.8 5.1 2.8a5.1 5.1 0 0 0-.1 3.8 5.5 5.5 0 0 0-1.5 3.8c0 5.2 3 6.4 6 6.76a4.8 4.8 0 0 0-1 3.24v4" />
-                      </svg>
+                      <GithubIcon className="w-4 h-4 text-blue-500 mt-0.5 shrink-0" />
                       <div className="flex-1 min-w-0">
                         <p className="text-[12px] font-medium text-blue-900 mb-0.5">将克隆至：</p>
-                        <Tooltip content={`${githubTargetDir.replace(/\\/g, '/')}/${githubRepoName || 'repo'}`}>
+                        <Tooltip content={`${githubTargetDir.replace(/\\/g, '/')}/${previewGithubFolderName}`}>
                           <p className="text-[11px] font-mono text-blue-700/90 truncate cursor-default">
-                            {githubTargetDir.replace(/\\/g, '/')}/{githubRepoName || 'repo'}
+                            {githubTargetDir.replace(/\\/g, '/')}/{previewGithubFolderName}
                           </p>
                         </Tooltip>
                       </div>
@@ -464,7 +545,7 @@ export function AddRepositoryDialog({
                   {isGithubDuplicate && (
                     <div className="mt-2 flex items-center space-x-2 p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-amber-800 text-[12px] animate-in fade-in duration-200">
                       <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                      <span>当前技能库已存在同名技能/仓库「{githubRepoName}」，请勿重复克隆</span>
+                      <span>当前技能库已存在同名目录「{githubRepoName}」，若为不同仓库将自动保存为「{previewGithubFolderName}」</span>
                     </div>
                   )}
                 </>

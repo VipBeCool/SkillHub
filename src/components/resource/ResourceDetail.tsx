@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { Download, ExternalLink, Check, Loader2, FileText, Code, Star, Copy, ChevronDown, ChevronRight, Trash2 } from 'lucide-react';
+import { Download, Check, Loader2, FileText, Code, Star, Copy, ChevronDown, ChevronRight, Trash2 } from 'lucide-react';
+import { GithubIcon } from '../search/SearchModal';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useResourceRegistry, refreshSingleRepoStar } from '../../hooks/useResourceRegistry';
 import { ResourceIcon } from './ResourceIcon';
@@ -308,7 +309,7 @@ export function ResourceDetail({
                   }
                 }}
               >
-                <ExternalLink className="w-3.5 h-3.5 text-[var(--color-muted)]" /> GitHub
+                <GithubIcon className="w-3.5 h-3.5 text-[var(--color-muted)]" /> GitHub
               </button>
             )}
           </div>

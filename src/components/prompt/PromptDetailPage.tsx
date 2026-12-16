@@ -1,13 +1,15 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Loader2, Edit2, Save, X, FileText, Folder, Copy, Languages, Star, ChevronDown, FileCode } from "lucide-react";
+import { Loader2, Edit2, Save, X, FileText, Folder, Copy, Star, ChevronDown, FileCode } from "lucide-react";
 import { Tooltip } from '../ui/Tooltip';
+import { TranslationToolbar, useDocumentTranslation } from '../ui/TranslationToolbar';
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { showToast } from '../ui/Toast';
 import { Prompt, PromptGroup } from "../../types";
 import { computeTagStats, parseTags, serializeTags, recordRecentTag } from "../../utils/tagStore";
+import { getMarkdownLinkTitle, handleMarkdownLinkClick } from "../../utils/markdownLink";
 
 interface PromptDetailPageProps {
   promptId?: string; // 如果为空，表示新建
@@ -22,11 +24,6 @@ export function PromptDetailPage({ promptId, isEditingInit = false, onSaveSucces
   const [isEditing, setIsEditing] = useState(isEditingInit || !promptId);
   const [saving, setSaving] = useState(false);
   const [viewMode, setViewMode] = useState<'formatted' | 'raw'>('formatted');
-  
-  // 翻译状态
-  const [translating, setTranslating] = useState(false);
-  const [targetLang, setTargetLang] = useState("original");
-  const [translations, setTranslations] = useState<Record<string, string>>({});
 
   // 表单状态
   const [title, setTitle] = useState("");
@@ -52,7 +49,22 @@ export function PromptDetailPage({ promptId, isEditingInit = false, onSaveSucces
   const [activeId, setActiveId] = useState<string>("");
   const [isTocHovered, setIsTocHovered] = useState(false);
 
-  const displayedContent = targetLang === "original" ? (prompt?.content || "") : (translations[targetLang] || prompt?.content || "");
+  const sourcePromptText = prompt?.content || content || "";
+  // 统一文档翻译状态（支持手动触发、停止与一键恢复原文，切换提示词/编辑保存自动重置）
+  const {
+    selectedLang,
+    activeLang,
+    cachedLangs,
+    isTranslating: translating,
+    displayedText: displayedContent,
+    handleSelectLang,
+    handleTranslate,
+    handleStop: handleStopTranslate,
+    handleRestoreOriginal,
+  } = useDocumentTranslation({
+    sourceText: sourcePromptText,
+    resetKey: promptId || "__new__",
+  });
 
   // 基于 DOM 真实渲染提取标题，确保与页面 100% 对应，不论是原文还是多语言译文
   useEffect(() => {
@@ -304,61 +316,6 @@ export function PromptDetailPage({ promptId, isEditingInit = false, onSaveSucces
     }
   };
 
-  // 切换提示词时重置翻译状态
-  useEffect(() => {
-    setTargetLang("original");
-    setTranslations({});
-  }, [promptId]);
-
-  // 智能推导推荐目标语言（严谨计算字符占比，彻底杜绝混排文本误判）
-  const suggestedTarget = useMemo(() => {
-    const rawText = prompt?.content || content || "";
-    const chineseChars = rawText.match(/[\u4e00-\u9fa5]/g) || [];
-    const englishWords = rawText.match(/[a-zA-Z]+/g) || [];
-    
-    const totalTokens = chineseChars.length + englishWords.length;
-    const isChineseContent = totalTokens > 0 && (chineseChars.length / totalTokens) >= 0.45 && chineseChars.length >= 20;
-
-    if (isChineseContent) {
-      return { lang: 'en', label: 'English', flag: '🇺🇸', name: '英文' };
-    } else {
-      return { lang: 'zh-CN', label: '中文', flag: '🇨🇳', name: '中文' };
-    }
-  }, [prompt?.content, content]);
-
-  const handleTranslate = async (langToTranslate?: string) => {
-    const lang = langToTranslate || targetLang;
-    const textToTranslate = prompt?.content || content;
-    if (!textToTranslate || lang === "original") return;
-    if (translations[lang]) return; // 已有翻译缓存直接使用
-    setTranslating(true);
-    try {
-      const translated = await invoke<string>("translate_text", { text: textToTranslate, targetLang: lang });
-      setTranslations(prev => ({ ...prev, [lang]: translated }));
-      showToast("翻译完成", "success");
-    } catch (e) {
-      showToast("翻译失败", "error");
-    } finally {
-      setTranslating(false);
-    }
-  };
-
-  // 一键快捷翻译 / 切换原文
-  const handleQuickTranslateToggle = async () => {
-    if (translating) return;
-    if (targetLang !== "original") {
-      // 当前在查看译文，一键切回原文
-      setTargetLang("original");
-    } else {
-      // 当前在查看原文，一键翻译并切换为推荐目标语言
-      const target = suggestedTarget.lang;
-      setTargetLang(target);
-      if (!translations[target]) {
-        await handleTranslate(target);
-      }
-    }
-  };
-
   const handleSelectGroup = async (newGroupId: string) => {
     setGroupId(newGroupId);
     setShowGroupDropdown(false);
@@ -534,60 +491,18 @@ export function PromptDetailPage({ promptId, isEditingInit = false, onSaveSucces
         <div className="flex items-center shrink-0 gap-1">
           {!isEditing ? (
             <>
-              {/* 翻译工具小胶囊：智能语言识别与一键快捷翻译 */}
-              {(prompt?.content || content) && (
-                <div className="flex items-center bg-black/5 hover:bg-black/[0.08] rounded-lg p-0.5 transition-colors mr-1.5">
-                  <Tooltip content={targetLang === 'original' ? `源内容: ${suggestedTarget.lang === 'en' ? '中文' : '外文'}` : `当前显示: ${targetLang === 'zh-CN' ? '中文译文' : targetLang}`}>
-                    <select
-                      value={targetLang}
-                      onChange={(e) => {
-                        const newLang = e.target.value;
-                        setTargetLang(newLang);
-                        if (newLang !== "original") {
-                          handleTranslate(newLang);
-                        }
-                      }}
-                      className="h-6 pl-1.5 pr-0.5 text-[11.5px] bg-transparent border-none focus:outline-none text-[var(--foreground)] font-medium cursor-pointer"
-                    >
-                      <option value="original">🌐 原文</option>
-                      <option value="zh-CN">🇨🇳 中文</option>
-                      <option value="en">🇺🇸 English</option>
-                      <option value="ja">🇯🇵 日本語</option>
-                      <option value="ko">🇰🇷 한국어</option>
-                      <option value="fr">🇫🇷 Français</option>
-                      <option value="es">🇪🇸 Español</option>
-                      <option value="de">🇩🇪 Deutsch</option>
-                      <option value="ru">🇷🇺 Русский</option>
-                    </select>
-                  </Tooltip>
-                  
-                  <div className="w-[1px] h-3 bg-black/10 mx-0.5" />
-                  
-                  <Tooltip content={
-                    translating 
-                      ? "正在极速翻译中..." 
-                      : targetLang !== "original"
-                      ? "点击切回原文" 
-                      : `一键翻译为${suggestedTarget.name} (${suggestedTarget.flag})`
-                  }>
-                    <button
-                      onClick={handleQuickTranslateToggle}
-                      disabled={translating}
-                      className={`h-6 px-2 rounded-md flex items-center gap-1 text-[11px] transition-all ${
-                        targetLang !== "original"
-                          ? 'bg-[var(--color-primary)] text-white shadow-xs font-semibold hover:bg-[var(--color-primary)]/90'
-                          : 'bg-white text-[var(--color-primary)] shadow-xs font-medium hover:bg-white/90 hover:scale-105'
-                      }`}
-                    >
-                      {translating ? (
-                        <Loader2 size={12} className="animate-spin text-current" />
-                      ) : (
-                        <Languages size={13} className="text-current" />
-                      )}
-                      <span>{targetLang !== "original" ? "原文" : "翻译"}</span>
-                    </button>
-                  </Tooltip>
-                </div>
+              {/* 统一翻译工具栏：手动选语种 + 触发翻译 / 停止 / 一键查看原文 */}
+              {sourcePromptText && (
+                <TranslationToolbar
+                  selectedLang={selectedLang}
+                  activeLang={activeLang}
+                  cachedLangs={cachedLangs}
+                  isTranslating={translating}
+                  onSelectLang={handleSelectLang}
+                  onTranslate={handleTranslate}
+                  onStop={handleStopTranslate}
+                  onRestoreOriginal={handleRestoreOriginal}
+                />
               )}
 
               {/* 视图模式切换：排版渲染 vs 纯文本 */}
@@ -617,7 +532,10 @@ export function PromptDetailPage({ promptId, isEditingInit = false, onSaveSucces
 
               <Tooltip content="编辑提示词">
                 <button 
-                  onClick={() => setIsEditing(true)} 
+                  onClick={() => {
+                    handleRestoreOriginal();
+                    setIsEditing(true);
+                  }} 
                   className="p-1.5 rounded-lg text-[var(--color-muted)] hover:bg-[var(--color-primary)]/10 hover:text-[var(--color-primary)] transition-colors"
                 >
                   <Edit2 className="w-4 h-4" />
@@ -662,6 +580,7 @@ export function PromptDetailPage({ promptId, isEditingInit = false, onSaveSucces
         {headings.length > 0 && !isEditing && (
           <div className="absolute right-3 top-36 bottom-8 z-20 pointer-events-none flex flex-col justify-start items-end">
             <div 
+              data-toc-nav="true"
               className="pointer-events-auto flex flex-col items-end max-h-full min-h-0"
               onMouseEnter={() => setIsTocHovered(true)}
               onMouseLeave={() => setIsTocHovered(false)}
@@ -898,42 +817,65 @@ export function PromptDetailPage({ promptId, isEditingInit = false, onSaveSucces
               {/* 正文渲染：支持 Markdown 排版（保留原生换行）与纯文本视图 */}
               {displayedContent ? (
                 viewMode === 'raw' ? (
-                  <div className="relative pb-12">
+                  <div key={activeLang || 'original'} className="relative pb-12">
                     <div className="p-5 rounded-xl bg-black/[0.02] dark:bg-white/[0.02] border border-black/5 dark:border-white/5 font-mono text-[13.5px] text-[var(--foreground)] leading-relaxed whitespace-pre-wrap break-words select-text">
                       {displayedContent}
                     </div>
                   </div>
                 ) : (
-                  <div className="prose max-w-none prose-headings:text-left prose-a:text-[#024ad8] prose-p:leading-relaxed prose-p:whitespace-pre-wrap prose-li:whitespace-pre-wrap pb-12">
+                  <div
+                    key={activeLang || 'original'}
+                    className="prose max-w-none prose-headings:text-left prose-a:text-[#024ad8] prose-p:leading-relaxed prose-p:whitespace-pre-wrap prose-li:whitespace-pre-wrap pb-12"
+                  >
                     <ReactMarkdown 
                       remarkPlugins={[remarkGfm]}
                       rehypePlugins={[rehypeRaw]}
                       components={{
+                        a({ href, children, ...props }: any) {
+                          return (
+                            <a
+                              {...props}
+                              href={href}
+                              title={getMarkdownLinkTitle(href)}
+                              onClick={(e) => {
+                                void handleMarkdownLinkClick(e, href);
+                              }}
+                            >
+                              {children}
+                            </a>
+                          );
+                        },
                         p({ children }) {
                           return <p className="leading-relaxed mb-4 whitespace-pre-wrap break-words">{children}</p>;
                         },
                         li({ children }) {
                           return <li className="leading-relaxed whitespace-pre-wrap break-words">{children}</li>;
                         },
-                        code({node, inline, className, children, ...props}: any) {
-                          return !inline ? (
+                        pre({ children }) {
+                          const codeChild = (children as any)?.props;
+                          const rawCode = String(codeChild?.children ?? '').replace(/\n$/, '');
+                          return (
                             <div className="relative group/code mt-3 mb-5 bg-gray-50 rounded-xl border border-gray-200 shadow-sm overflow-hidden">
-                              <pre className="p-4 m-0 overflow-x-auto text-[13px] leading-relaxed" {...props}>
-                                <code className={className}>{children}</code>
+                              <pre className="p-4 m-0 overflow-x-auto text-[13px] leading-relaxed bg-transparent border-0">
+                                {children}
                               </pre>
                               <button
+                                type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  navigator.clipboard.writeText(String(children));
+                                  navigator.clipboard.writeText(rawCode);
                                   showToast("代码已复制", "success");
                                 }}
-                                className="absolute top-2.5 right-2.5 p-1.5 bg-white border border-gray-200 rounded-md text-gray-400 hover:text-gray-700 opacity-0 group-hover/code:opacity-100 transition-opacity shadow-sm"
+                                className="absolute top-2.5 right-2.5 p-1.5 bg-white border border-gray-200 rounded-md text-gray-400 hover:text-gray-700 opacity-0 group-hover/code:opacity-100 transition-opacity shadow-sm cursor-pointer"
                               >
                                 <Copy className="w-4 h-4" />
                               </button>
                             </div>
-                          ) : (
-                            <code className="bg-gray-100 text-[13px] px-1.5 py-0.5 rounded-md text-gray-800 font-mono" {...props}>
+                          );
+                        },
+                        code({ className, children, ...props }: any) {
+                          return (
+                            <code className={className} {...props}>
                               {children}
                             </code>
                           );

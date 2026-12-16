@@ -1,9 +1,10 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { Plus, Download, Star, LayoutGrid, Trash2, Trash, FolderPlus, MoreHorizontal, X, Folder, Edit2, FolderX, Tag, PanelRightClose, PanelRightOpen, ChevronRight, ChevronDown, Loader2, Copy, RotateCcw, MessageSquareQuote, Globe, SlidersHorizontal, Check, Minus } from "lucide-react";
+import { Plus, Download, Star, LayoutGrid, Grip, List, Trash2, Trash, FolderPlus, MoreHorizontal, X, Folder, Edit2, FolderX, Tag, PanelRightClose, PanelRightOpen, ChevronRight, ChevronDown, ChevronUp, Loader2, Copy, RotateCcw, MessageSquareQuote, Store, SlidersHorizontal, Check, Minus } from "lucide-react";
 import { Prompt, PromptGroup, PromptVersion } from "./types";
 import { PromptCard } from "./components/prompt/PromptCard";
+import { PromptListView } from "./components/prompt/PromptListView";
 import { SelectionArea, SelectionEvent } from "@viselect/react";
 import { findStoreResourceForPrompt } from "./utils/resourceMatch";
 import registryData from "./data/resource-registry.json";
@@ -345,12 +346,12 @@ export function PromptSidebarNav({
             >
               {isTagsExpanded ? (
                 <>
-                  <ChevronDown className="w-3 h-3" />
+                  <ChevronUp className="w-3 h-3" />
                   <span>收起标签</span>
                 </>
               ) : (
                 <>
-                  <ChevronRight className="w-3 h-3" />
+                  <ChevronDown className="w-3 h-3" />
                   <span>显示全部 ({tagList.length})</span>
                 </>
               )}
@@ -506,6 +507,20 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
   const [detailPromptCache, setDetailPromptCache] = useState<Prompt | null>(null);
   const isDraggingRef = useRef(false); // 追踪框选状态，避免干扰
   const [quickLookOpen, setQuickLookOpen] = useState(false);
+  const [viewMode, setViewModeState] = useState<'grid' | 'list'>(() => {
+    try {
+      const saved = localStorage.getItem('skillhub_prompt_view_mode');
+      return saved === 'list' ? 'list' : 'grid';
+    } catch {
+      return 'grid';
+    }
+  });
+  const setViewMode = useCallback((mode: 'grid' | 'list') => {
+    setViewModeState(mode);
+    try {
+      localStorage.setItem('skillhub_prompt_view_mode', mode);
+    } catch {}
+  }, []);
 
   // 当处于 prompt-detail 时，确保能拿到当前详情对应的 prompt 对象，哪怕它不在被当前过滤条件的 prompts 列表中
   useEffect(() => {
@@ -897,12 +912,15 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
         
         e.preventDefault();
         
-        // 计算列数
-        const grid = document.querySelector('.prompt-grid');
-        let columns = 3; // 默认
-        if (grid) {
-          const gridStyle = window.getComputedStyle(grid);
-          columns = gridStyle.gridTemplateColumns.split(' ').length;
+        // 计算列数（列表视图固定单列，卡片视图读取 CSS Grid 实际列数）
+        let columns = 1;
+        if (viewMode === 'grid') {
+          const grid = document.querySelector('.prompt-grid');
+          columns = 3;
+          if (grid) {
+            const gridStyle = window.getComputedStyle(grid);
+            columns = gridStyle.gridTemplateColumns.split(' ').length;
+          }
         }
 
         const currentId = lastSelectedId || Array.from(selectedIds)[0];
@@ -932,7 +950,7 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
     
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [prompts, selectedIds, lastSelectedId, quickLookOpen]);
+  }, [prompts, selectedIds, lastSelectedId, quickLookOpen, viewMode]);
   const [exportingPrompts, setExportingPrompts] = useState<Prompt[]>([]);
 
   // 右键菜单
@@ -1190,6 +1208,55 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
     applyPromptsFavoriteState([id], newVal);
   }, [applyPromptsFavoriteState]);
 
+  const handleCopyPrompt = useCallback((copiedPrompt: Prompt) => {
+    const bump = (p: Prompt) => (p.id === copiedPrompt.id ? { ...p, use_count: (p.use_count || 0) + 1 } : p);
+    setPrompts(prev => prev.map(bump));
+    setAllPromptsPool(prev => prev.map(bump));
+    setInspectorData(prev =>
+      prev && prev.prompt.id === copiedPrompt.id
+        ? { ...prev, prompt: { ...prev.prompt, use_count: (prev.prompt.use_count || 0) + 1 } }
+        : prev
+    );
+  }, []);
+
+  const handleRestorePrompt = useCallback((p: Prompt) => {
+    invoke("restore_prompts", { ids: [p.id] }).then(() => {
+      showToast("已恢复", "success");
+      setSelectedIds(new Set());
+      setInspectorData(null);
+      fetchData();
+    });
+  }, [fetchData]);
+
+  const handleHardDeletePrompt = useCallback(async (p: Prompt) => {
+    if (!(await waitConfirm("确认彻底删除该提示词吗？此操作不可恢复！", "彻底删除"))) return;
+    invoke("hard_delete_prompts", { ids: [p.id] }).then(() => {
+      showToast("已彻底删除", "success");
+      setSelectedIds(new Set());
+      setInspectorData(null);
+      fetchData();
+    });
+  }, [fetchData]);
+
+  const handleDoubleClickPrompt = useCallback((p: Prompt) => {
+    if (filter !== "trash" && onOpenPromptDetail) {
+      onOpenPromptDetail(p.title || '无标题提示词', p.id, false);
+    }
+  }, [filter, onOpenPromptDetail]);
+
+  const handleContextMenuPrompt = useCallback((e: React.MouseEvent, p: Prompt) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextPrompt(p);
+    if (!selectedIds.has(p.id)) {
+      setSelectedIds(new Set([p.id]));
+      invoke<PromptVersion[]>("get_prompt_versions", { promptId: p.id })
+        .then(versions => setInspectorData({ prompt: p, versions }))
+        .catch(() => setInspectorData({ prompt: p, versions: [] }));
+    }
+    showContextMenu(e);
+  }, [selectedIds, showContextMenu]);
+
   const handleSetPromptsFavoriteBatch = useCallback(async (targetPrompts: Prompt[], targetState: boolean) => {
     const toToggle = targetPrompts.filter(p => p.is_favorite !== targetState);
     if (toToggle.length === 0) return;
@@ -1274,6 +1341,38 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
             </h1>
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            <div className="h-7 box-border flex items-center bg-black/[0.05] border border-black/[0.06] rounded-lg p-[2px]">
+              <Tooltip content="卡片视图" side="bottom">
+                <button
+                  type="button"
+                  aria-label="卡片视图"
+                  aria-pressed={viewMode === 'grid'}
+                  onClick={() => setViewMode('grid')}
+                  className={`h-full px-2 flex items-center justify-center rounded-[6px] transition-all cursor-pointer ${
+                    viewMode === 'grid'
+                      ? 'bg-white shadow-xs text-[var(--foreground)]'
+                      : 'text-[var(--color-muted)] hover:text-[var(--foreground)]'
+                  }`}
+                >
+                  <Grip className="w-3.5 h-3.5" />
+                </button>
+              </Tooltip>
+              <Tooltip content="列表视图" side="bottom">
+                <button
+                  type="button"
+                  aria-label="列表视图"
+                  aria-pressed={viewMode === 'list'}
+                  onClick={() => setViewMode('list')}
+                  className={`h-full px-2 flex items-center justify-center rounded-[6px] transition-all cursor-pointer ${
+                    viewMode === 'list'
+                      ? 'bg-white shadow-xs text-[var(--foreground)]'
+                      : 'text-[var(--color-muted)] hover:text-[var(--foreground)]'
+                  }`}
+                >
+                  <List className="w-3.5 h-3.5" />
+                </button>
+              </Tooltip>
+            </div>
             {prompts.length > 0 && filter === "trash" && (
               <button
                 onClick={handleEmptyTrash}
@@ -1338,8 +1437,8 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
               <SelectionArea
                 className="min-h-full flex flex-col"
                 onBeforeStart={({ event }: SelectionEvent) => {
-                  // 点击在 prompt-card 上不启动框选
-                  if ((event?.target as Element)?.closest?.('[data-prompt-id]')) return false;
+                  // 点击在提示词项或列表表头上不启动框选
+                  if ((event?.target as Element)?.closest?.('[data-prompt-id], [data-prompt-list-header]')) return false;
                   // 点击空白区：立即清空选中（取消高亮），然后允许框选继续
                   setSelectedIds(new Set());
                   setInspectorData(null);
@@ -1351,77 +1450,71 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
                   handleSelectionMove(e);
                 }}
                 onStop={() => { setTimeout(() => { isDraggingRef.current = false; }, 200); }}
-                selectables=".prompt-card"
+                selectables=".prompt-card, .prompt-list-row"
                 features={{ touch: false, range: true, singleTap: { allow: false } }}
               >
-                {/* grid 内容区，使用自适应列宽替代视口断点，随左右边栏缩放平滑调整列数 */}
-                <div 
-                  className="prompt-grid flex-1 px-6 pt-3 pb-20 grid gap-4 content-start"
-                  style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))' }}
-                  onPointerDown={(e) => {
-                    // 点击网格空白处（非卡片）时清空选择，不调用 stopPropagation 确保事件继续冒泡给 SelectionArea
-                    if (e.target === e.currentTarget) {
+                {viewMode === 'list' ? (
+                  <PromptListView
+                    prompts={prompts}
+                    groups={groups}
+                    selectedIds={selectedIds}
+                    isTrashMode={filter === "trash"}
+                    onSelect={handleCardSelect}
+                    onClick={(e, p) => handleSelectPrompt(p, e)}
+                    onDoubleClick={handleDoubleClickPrompt}
+                    onContextMenu={handleContextMenuPrompt}
+                    onFavoriteToggle={handleFavoriteToggle}
+                    onCopy={handleCopyPrompt}
+                    onRestore={handleRestorePrompt}
+                    onHardDelete={handleHardDeletePrompt}
+                    onEmptyPointerDown={() => {
                       setSelectedIds(new Set());
                       setInspectorData(null);
-                    }
-                  }}
-                  onContextMenu={(e) => {
-                    if (e.target === e.currentTarget) {
+                    }}
+                    onEmptyContextMenu={(e) => {
                       e.preventDefault();
                       setContextPrompt(null);
                       showContextMenu(e);
-                    }
-                  }}
-                >
-                  {prompts.map(prompt => (
-                    <PromptCard
-                      key={prompt.id}
-                      prompt={prompt}
-                      isTrashMode={filter === "trash"}
-                      onRestore={(p) => {
-                        invoke("restore_prompts", { ids: [p.id] }).then(() => {
-                          showToast("已恢复", "success");
-                          setSelectedIds(new Set());
-                          setInspectorData(null);
-                          fetchData();
-                        });
-                      }}
-                      onHardDelete={async (p) => {
-                        if (!(await waitConfirm("确认彻底删除该提示词吗？此操作不可恢复！", "彻底删除"))) return;
-                        invoke("hard_delete_prompts", { ids: [p.id] }).then(() => {
-                          showToast("已彻底删除", "success");
-                          setSelectedIds(new Set());
-                          setInspectorData(null);
-                          fetchData();
-                        });
-                      }}
-                      selected={selectedIds.has(prompt.id)}
-                      onSelect={handleCardSelect}
-                      onClick={(e, p) => handleSelectPrompt(p, e)}
-                      onDoubleClick={(p) => { 
-                        if (filter !== "trash") {
-                          if (onOpenPromptDetail) {
-                            onOpenPromptDetail(p.title || '无标题提示词', p.id, false);
-                          }
-                        }
-                      }}
-                      onContextMenu={(e, p) => {
+                    }}
+                  />
+                ) : (
+                  /* grid 内容区，使用自适应列宽替代视口断点，随左右边栏缩放平滑调整列数 */
+                  <div
+                    className="prompt-grid flex-1 px-6 pt-3 pb-20 grid gap-4 content-start"
+                    style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))' }}
+                    onPointerDown={(e) => {
+                      // 点击网格空白处（非卡片）时清空选择，不调用 stopPropagation 确保事件继续冒泡给 SelectionArea
+                      if (e.target === e.currentTarget) {
+                        setSelectedIds(new Set());
+                        setInspectorData(null);
+                      }
+                    }}
+                    onContextMenu={(e) => {
+                      if (e.target === e.currentTarget) {
                         e.preventDefault();
-                        e.stopPropagation();
-                        setContextPrompt(p);
-                        if (!selectedIds.has(p.id)) {
-                          setSelectedIds(new Set([p.id]));
-                          invoke<PromptVersion[]>("get_prompt_versions", { promptId: p.id })
-                            .then(versions => setInspectorData({ prompt: p, versions }))
-                            .catch(() => setInspectorData({ prompt: p, versions: [] }));
-                        }
+                        setContextPrompt(null);
                         showContextMenu(e);
-                      }}
-                      onFavoriteToggle={handleFavoriteToggle}
-                      onCopy={() => {}}
-                    />
-                  ))}
-                </div>
+                      }
+                    }}
+                  >
+                    {prompts.map(prompt => (
+                      <PromptCard
+                        key={prompt.id}
+                        prompt={prompt}
+                        isTrashMode={filter === "trash"}
+                        onRestore={handleRestorePrompt}
+                        onHardDelete={handleHardDeletePrompt}
+                        selected={selectedIds.has(prompt.id)}
+                        onSelect={handleCardSelect}
+                        onClick={(e, p) => handleSelectPrompt(p, e)}
+                        onDoubleClick={handleDoubleClickPrompt}
+                        onContextMenu={handleContextMenuPrompt}
+                        onFavoriteToggle={handleFavoriteToggle}
+                        onCopy={handleCopyPrompt}
+                      />
+                    ))}
+                  </div>
+                )}
               </SelectionArea>
             )}
           </div>
@@ -1725,7 +1818,7 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
                             className="inline-flex items-center gap-1 text-[12px] text-[var(--foreground)]/80 hover:text-[var(--color-primary)] hover:underline font-medium transition-colors cursor-pointer"
                             title="在资源社区中查看此提示词"
                           >
-                            <Globe size={12} className="opacity-70" />
+                            <Store size={12} className="opacity-70" />
                             <span>在资源社区中查看</span>
                           </button>
                         </div>
@@ -1834,7 +1927,6 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
                   }
                 },
                 buildPromptTagSubmenu(selectedTargetPrompts),
-                { separator: true, id: 'sep_tag_multi', label: '' },
                 { id: 'export_multi', label: `导出选中的 ${selectedIds.size} 项`, icon: <Download size={14} />, onClick: () => { 
                     setExportingPrompts(selectedTargetPrompts); 
                     setIsExportDialogOpen(true); 
@@ -1891,7 +1983,7 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
                 ...(matchedStoreRes ? [{
                   id: 'view_in_store',
                   label: '在资源社区中查看',
-                  icon: <Globe size={14} />,
+                  icon: <Store size={14} />,
                   onClick: () => {
                     onViewInStore?.(matchedStoreRes.id);
                     hideContextMenu();
@@ -1904,6 +1996,7 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
                   hideContextMenu(); 
                 } 
               },
+              { separator: true, id: 'sep_prompt_organize', label: '' },
               { id: 'favorite', label: contextPrompt.is_favorite ? '取消星标' : '星标', icon: <Star size={14} className={contextPrompt.is_favorite ? "fill-amber-400 text-amber-500" : ""} />, onClick: async () => {
                   const prevVal = contextPrompt.is_favorite;
                   const nextVal = !prevVal;
@@ -1984,11 +2077,14 @@ export function PromptModule({ filter, refreshKey, activePromptId, onGroupsChang
         }}
         onNavigate={(direction) => {
             if (selectedIds.size === 0) return;
-            const grid = document.querySelector('.prompt-grid');
-            let columns = 3;
-            if (grid) {
+            let columns = 1;
+            if (viewMode === 'grid') {
+              const grid = document.querySelector('.prompt-grid');
+              columns = 3;
+              if (grid) {
                 const gridStyle = window.getComputedStyle(grid);
                 columns = gridStyle.gridTemplateColumns.split(' ').length;
+              }
             }
             const currentId = lastSelectedId || Array.from(selectedIds)[0];
             const nextPrompt = getNextElement(

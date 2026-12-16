@@ -47,3 +47,11 @@ tauri-plugin-autostart = "2"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSGeometry"] }
 objc2-app-kit = { version = "0.3", features = ["NSEvent", "NSScreen", "NSWindow", "NSApplication"] }
+
+# 发布包体积优化（裁剪符号表、LTO 死代码消除、面向体积优化）
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

@@ -4,6 +4,7 @@ import App from "./App";
 import { TooltipProvider } from "./components/ui/Tooltip";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { initGlobalScrollbarBehavior } from "./utils/scrollbar";
+import { handleMarkdownLinkClick } from "./utils/markdownLink";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { QuickAccessPanel } from "./components/tray/QuickAccessPanel";
 import "./index.css";
@@ -16,6 +17,16 @@ document.addEventListener("contextmenu", (e) => {
   if (!e.altKey) {
     e.preventDefault();
   }
+});
+
+// 全局拦截未被组件消费的 <a href> 点击，避免在 Tauri WebView 内触发页面跳转或 SPA 重载
+document.addEventListener("click", (e) => {
+  if (e.defaultPrevented) return;
+  const anchor = (e.target as HTMLElement | null)?.closest("a[href]") as HTMLAnchorElement | null;
+  if (!anchor || anchor.hasAttribute("download")) return;
+  const rawHref = anchor.getAttribute("href");
+  if (!rawHref || rawHref.startsWith("blob:")) return;
+  void handleMarkdownLinkClick(e, rawHref);
 });
 
 const currentWindow = getCurrentWindow();

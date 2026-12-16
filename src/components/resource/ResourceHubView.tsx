@@ -15,7 +15,6 @@ import {
   SlidersHorizontal,
   Star,
   AlertCircle,
-  ArrowUpRight,
   Layers,
   Key,
   Flame,
@@ -41,6 +40,7 @@ import type {
   SubscribedRepoSyncResult,
 } from '../../types/resourceHub';
 import type { GroupedRepo, SourceDirectory } from '../../types';
+import { GithubIcon } from '../search/SearchModal';
 import {
   CURATED_LEADERBOARDS,
   LINKLY_CATEGORY_LABELS,
@@ -1436,7 +1436,7 @@ export function ResourceHubView({
                         className="p-1.5 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer"
                         title="在 GitHub 打开"
                       >
-                        <ExternalLink className="w-3.5 h-3.5" />
+                        <GithubIcon className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </div>
@@ -2028,7 +2028,7 @@ export function ResourceHubView({
                             className="p-1.5 rounded-lg text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 cursor-pointer"
                             title="在 GitHub 查看"
                           >
-                            <ArrowUpRight className="w-3.5 h-3.5" />
+                            <GithubIcon className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </div>

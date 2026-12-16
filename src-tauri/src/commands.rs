@@ -398,12 +398,12 @@ pub async fn import_skills_to_directory(
                 let stem = src_path.file_stem().unwrap_or_default().to_string_lossy();
                 let ext = src_path.extension().unwrap_or_default().to_string_lossy();
                 if ext.is_empty() {
-                    format!("{}_{}", stem, counter)
+                    format!("{}-{}", stem, counter)
                 } else {
-                    format!("{}_{}.{}", stem, counter, ext)
+                    format!("{}-{}.{}", stem, counter, ext)
                 }
             } else {
-                format!("{}_{}", name_str, counter)
+                format!("{}-{}", name_str, counter)
             };
             final_target_dir = base_target_dir.join(new_name);
             counter += 1;
@@ -459,7 +459,7 @@ pub async fn scan_and_add_source_directory(
             // Handle name collision
             let mut counter = 1;
             while final_target_dir.exists() {
-                let new_name = format!("{}_{}", dir_name.to_string_lossy(), counter);
+                let new_name = format!("{}-{}", dir_name.to_string_lossy(), counter);
                 final_target_dir = base_target_dir.join(new_name);
                 counter += 1;
             }
@@ -705,6 +705,118 @@ pub async fn import_local_skills_to_workspace(
     Ok(())
 }
 
+/// 将 Git 仓库 URL 归一化为可比对的 `host/owner/repo` 身份标识（忽略协议、大小写与 `.git` 后缀）
+fn normalize_git_repo_identity(url: &str) -> String {
+    if let Ok((host, owner, repo, _)) = crate::resource_hub::parse_repo_input(url) {
+        return format!(
+            "{}/{}/{}",
+            host.trim().to_lowercase(),
+            owner.trim().to_lowercase(),
+            repo.trim().to_lowercase()
+        );
+    }
+    let trimmed = url.trim().trim_end_matches('/');
+    trimmed
+        .strip_suffix(".git")
+        .or_else(|| trimmed.strip_suffix(".GIT"))
+        .unwrap_or(trimmed)
+        .to_lowercase()
+}
+
+/// 检查磁盘目录与目标仓库身份匹配，遇不同来源同名目录则自动递增 `-1`、`-2`...
+fn resolve_github_clone_folder_name(
+    workspace_root: &Path,
+    base_name: &str,
+    url: &str,
+) -> Result<String, String> {
+    let safe_base = crate::resource_hub::sanitize_folder_name(base_name);
+    let target_identity = normalize_git_repo_identity(url);
+
+    for counter in 0u32..1000 {
+        let candidate_name = if counter == 0 {
+            safe_base.clone()
+        } else {
+            format!("{}-{}", safe_base, counter)
+        };
+        let candidate_path = workspace_root.join(&candidate_name);
+
+        if !candidate_path.exists() {
+            return Ok(candidate_name);
+        }
+
+        let same_git = crate::git_engine::read_remote_url_from_git_config(&candidate_path)
+            .is_some_and(|u| normalize_git_repo_identity(&u) == target_identity);
+        if same_git {
+            return Err(format!(
+                "当前技能库已存在该 GitHub 仓库「{}」，无需重复克隆",
+                candidate_name
+            ));
+        }
+
+        if let Some(meta) = crate::resource_hub::read_source_meta(&candidate_path) {
+            if meta.subpath.trim().is_empty() {
+                let meta_host = if meta.host.trim().is_empty() {
+                    "github.com".to_string()
+                } else {
+                    meta.host.trim().to_lowercase()
+                };
+                let meta_identity = format!(
+                    "{}/{}/{}",
+                    meta_host,
+                    meta.owner.trim().to_lowercase(),
+                    meta.repo.trim().to_lowercase()
+                );
+                if meta_identity == target_identity {
+                    return Err(format!(
+                        "当前技能库已存在该 GitHub 仓库「{}」，无需重复克隆",
+                        candidate_name
+                    ));
+                }
+            }
+        }
+    }
+
+    Err(format!("目录「{}」重名次数过多，请清理后重试", safe_base))
+}
+
+/// 解析 GitHub 仓库克隆的目标文件夹名：同上游已存在时报错拦截，跨仓库撞名时自动追加 `-1`、`-2`...
+#[tauri::command]
+pub fn resolve_github_clone_target(
+    state: State<'_, AppState>,
+    url: String,
+    workspace_dir: String,
+    repo_name: String,
+    source_dir_id: String,
+) -> Result<String, String> {
+    let target_identity = normalize_git_repo_identity(&url);
+
+    if !source_dir_id.trim().is_empty() {
+        let db = state.db.lock().unwrap();
+        let mut stmt = db
+            .prepare("SELECT name, local_path, github_url FROM repositories WHERE source_dir_id = ?1")
+            .map_err(|e| e.to_string())?;
+
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map(rusqlite::params![source_dir_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        for (name, local_path, gh_url) in rows {
+            if normalize_git_repo_identity(&gh_url) == target_identity && Path::new(&local_path).exists() {
+                return Err(format!(
+                    "当前技能库已导入过该 GitHub 仓库「{}」，无需重复克隆",
+                    name
+                ));
+            }
+        }
+    }
+
+    resolve_github_clone_folder_name(Path::new(&workspace_dir), &repo_name, &url)
+}
+
 #[tauri::command]
 pub async fn import_github_skills_to_workspace(
     app: tauri::AppHandle,
@@ -721,22 +833,25 @@ pub async fn import_github_skills_to_workspace(
 
     {
         let db = state.db.lock().unwrap();
-        let norm_url = url.trim().trim_end_matches('/').trim_end_matches(".git");
-        let mut stmt = db.prepare(
-            "SELECT id, name, local_path FROM repositories WHERE source_dir_id = ?1 AND (
-                TRIM(RTRIM(RTRIM(github_url, '/'), '.git')) = ?2
-                OR local_path = ?3
-            )"
-        ).map_err(|e| e.to_string())?;
+        let target_identity = normalize_git_repo_identity(&url);
+        let mut stmt = db
+            .prepare("SELECT id, name, local_path, github_url FROM repositories WHERE source_dir_id = ?1")
+            .map_err(|e| e.to_string())?;
 
-        let existing_repos: Vec<(String, String, String)> = stmt.query_map(
-            rusqlite::params![source_dir_id, norm_url, target_dir],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        ).map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok())
-        .collect();
+        let existing_repos: Vec<(String, String, String, String)> = stmt
+            .query_map(rusqlite::params![source_dir_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
 
-        for (id, name, local_path) in existing_repos {
+        for (id, name, local_path, gh_url) in existing_repos {
+            let same_repo = normalize_git_repo_identity(&gh_url) == target_identity
+                || Path::new(&local_path) == target_path.as_path();
+            if !same_repo {
+                continue;
+            }
             let p = std::path::Path::new(&local_path);
             if p.exists() {
                 return Err(format!("当前技能库已导入过该 GitHub 仓库「{}」，无需重复克隆", name));
@@ -2349,81 +2464,1428 @@ pub fn add_online_skill(
     Ok(())
 }
 
-use std::sync::atomic::{AtomicI64, Ordering};
-static GOOGLE_FAIL_TIMESTAMP: AtomicI64 = AtomicI64::new(0);
+const TRANSLATE_CANCELLED_ERR: &str = "__CANCELLED__";
+const TRANSLATE_PROVIDER_COOLDOWN_SECS: i64 = 120;
+const TRANSLATE_BING_RATELIMIT_COOLDOWN_SECS: i64 = 180;
+const TRANSLATE_PREFERRED_TTL_SECS: i64 = 1200; // 会话锁源 20 分钟
+const TRANSLATE_CONNECT_TIMEOUT_MS: u64 = 2500;
+const TRANSLATE_MAX_UNIT_CHARS: usize = 450;
+const TRANSLATE_MAX_BATCH_ITEMS: usize = 18;
+const TRANSLATE_MAX_BATCH_CHARS: usize = 1600;
+const TRANSLATE_BING_SUBBATCH_CHARS: usize = 900; // 必应匿名单次请求保守上限（<1000）
+const TRANSLATE_GOOGLE_CONCURRENCY: usize = 4;
+const TRANSLATE_BING_CONCURRENCY: usize = 2; // 限制必应并发度以降低触发风控限流概率
+const TRANSLATE_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
-fn unescape_html(s: &str) -> String {
-    s.replace("&quot;", "\"")
-     .replace("&#39;", "'")
-     .replace("&apos;", "'")
-     .replace("&lt;", "<")
-     .replace("&gt;", ">")
-     .replace("&amp;", "&")
+// 各翻译通道冷却截止时间戳（Unix 秒，0 表示就绪）
+static BING_DIRECT_COOLDOWN_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static BING_PROXY_COOLDOWN_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static GOOGLE_PROXY_COOLDOWN_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static GOOGLE_DIRECT_COOLDOWN_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static TENCENT_DIRECT_COOLDOWN_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static MYMEMORY_DIRECT_COOLDOWN_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static MYMEMORY_PROXY_COOLDOWN_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum TranslateProvider {
+    None = 0,
+    BingDirect = 1,
+    BingProxy = 2,
+    GoogleProxy = 3,
+    GoogleDirect = 4,
 }
 
-async fn translate_chunk_google(client: &reqwest::Client, chunk: &str, target_lang: &str) -> Result<String, String> {
-    use serde_json::Value;
-
-    let url = format!(
-        "https://translate.googleapis.com/translate_a/single?client=dict-chrome-ex&sl=auto&tl={}&dt=t",
-        target_lang
-    );
-    let body = format!("q={}", urlencoding::encode(chunk));
-
-    let res = client
-        .post(&url)
-        .timeout(std::time::Duration::from_millis(1500))
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| format!("Google network error: {}", e))?;
-
-    let status = res.status();
-    let text_response = res.text().await.unwrap_or_default();
-
-    if !status.is_success() {
-        return Err(format!("Google API status {}: {}", status, text_response));
+impl TranslateProvider {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::BingDirect,
+            2 => Self::BingProxy,
+            3 => Self::GoogleProxy,
+            4 => Self::GoogleDirect,
+            _ => Self::None,
+        }
     }
 
-    let json: Value = serde_json::from_str(&text_response)
-        .map_err(|e| format!("Failed to parse Google JSON: {}", e))?;
+    fn is_bing(self) -> bool {
+        matches!(self, Self::BingDirect | Self::BingProxy)
+    }
 
-    let mut translated = String::new();
-    if let Some(array) = json.as_array() {
-        if let Some(sentences) = array.get(0).and_then(|v| v.as_array()) {
-            for sentence in sentences {
-                if let Some(text_part) = sentence.get(0).and_then(|v| v.as_str()) {
-                    translated.push_str(text_part);
+    fn cooldown_atomic(self) -> Option<&'static std::sync::atomic::AtomicI64> {
+        match self {
+            Self::None => None,
+            Self::BingDirect => Some(&BING_DIRECT_COOLDOWN_UNTIL),
+            Self::BingProxy => Some(&BING_PROXY_COOLDOWN_UNTIL),
+            Self::GoogleProxy => Some(&GOOGLE_PROXY_COOLDOWN_UNTIL),
+            Self::GoogleDirect => Some(&GOOGLE_DIRECT_COOLDOWN_UNTIL),
+        }
+    }
+}
+
+// 会话级首选高速源（竞速胜出后自动锁定 20 分钟）
+static PREFERRED_PROVIDER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PREFERRED_PROVIDER_EXPIRES_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+#[derive(Clone, Debug)]
+struct BingAuthSession {
+    base_url: String,
+    referer_url: String,
+    ig: String,
+    iid: String,
+    key: String,
+    token: String,
+    cookie_header: String,
+    expires_at_ms: i64,
+    sfx: u32,
+}
+
+static BING_DIRECT_SESSION: std::sync::OnceLock<tokio::sync::Mutex<Option<BingAuthSession>>> =
+    std::sync::OnceLock::new();
+static BING_PROXY_SESSION: std::sync::OnceLock<tokio::sync::Mutex<Option<BingAuthSession>>> =
+    std::sync::OnceLock::new();
+
+fn bing_session_cache(use_proxy: bool) -> &'static tokio::sync::Mutex<Option<BingAuthSession>> {
+    if use_proxy {
+        BING_PROXY_SESSION.get_or_init(|| tokio::sync::Mutex::new(None))
+    } else {
+        BING_DIRECT_SESSION.get_or_init(|| tokio::sync::Mutex::new(None))
+    }
+}
+
+static TRANSLATE_PROXY_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+static TRANSLATE_DIRECT_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+struct TranslationCancelToken {
+    cancelled: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl TranslationCancelToken {
+    fn new() -> Self {
+        Self {
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn wait_cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+static ACTIVE_TRANSLATIONS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<TranslationCancelToken>>>,
+> = std::sync::OnceLock::new();
+
+fn active_translations() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, std::sync::Arc<TranslationCancelToken>>,
+> {
+    ACTIVE_TRANSLATIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+struct ActiveTranslationGuard {
+    request_id: String,
+}
+
+impl Drop for ActiveTranslationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = active_translations().lock() {
+            map.remove(&self.request_id);
+        }
+    }
+}
+
+fn translate_proxy_client() -> &'static reqwest::Client {
+    TRANSLATE_PROXY_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(TRANSLATE_CONNECT_TIMEOUT_MS))
+            .pool_max_idle_per_host(6)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn translate_direct_client() -> &'static reqwest::Client {
+    TRANSLATE_DIRECT_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_millis(TRANSLATE_CONNECT_TIMEOUT_MS))
+            .pool_max_idle_per_host(6)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn is_cooldown_elapsed(now: i64, cooldown_until: i64) -> bool {
+    cooldown_until <= 0 || now >= cooldown_until
+}
+
+fn is_provider_ready(cooldown_until: &std::sync::atomic::AtomicI64) -> bool {
+    let until = cooldown_until.load(std::sync::atomic::Ordering::Relaxed);
+    is_cooldown_elapsed(chrono::Utc::now().timestamp(), until)
+}
+
+fn mark_provider_cooldown(cooldown_until: &std::sync::atomic::AtomicI64, secs: i64) {
+    let until = chrono::Utc::now().timestamp() + secs.max(1);
+    cooldown_until.store(until, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn mark_provider_ok(cooldown_until: &std::sync::atomic::AtomicI64) {
+    cooldown_until.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn resolve_preferred_provider_at(now: i64, raw: u8, expires_at: i64) -> TranslateProvider {
+    let provider = TranslateProvider::from_u8(raw);
+    if provider == TranslateProvider::None || expires_at <= 0 || now >= expires_at {
+        return TranslateProvider::None;
+    }
+    provider
+}
+
+fn get_preferred_provider() -> TranslateProvider {
+    let now = chrono::Utc::now().timestamp();
+    let raw = PREFERRED_PROVIDER.load(std::sync::atomic::Ordering::Relaxed);
+    let expires_at = PREFERRED_PROVIDER_EXPIRES_AT.load(std::sync::atomic::Ordering::Relaxed);
+    let provider = resolve_preferred_provider_at(now, raw, expires_at);
+    if let Some(cd) = provider.cooldown_atomic() {
+        if !is_provider_ready(cd) {
+            return TranslateProvider::None;
+        }
+    }
+    provider
+}
+
+fn set_preferred_provider(provider: TranslateProvider) {
+    if provider == TranslateProvider::None {
+        PREFERRED_PROVIDER.store(0, std::sync::atomic::Ordering::Relaxed);
+        PREFERRED_PROVIDER_EXPIRES_AT.store(0, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    let expires_at = chrono::Utc::now().timestamp() + TRANSLATE_PREFERRED_TTL_SECS;
+    PREFERRED_PROVIDER_EXPIRES_AT.store(expires_at, std::sync::atomic::Ordering::Relaxed);
+    PREFERRED_PROVIDER.store(provider as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn clear_preferred_provider_if(provider: TranslateProvider) {
+    if provider == TranslateProvider::None {
+        return;
+    }
+    if PREFERRED_PROVIDER
+        .compare_exchange(
+            provider as u8,
+            TranslateProvider::None as u8,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        PREFERRED_PROVIDER_EXPIRES_AT.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn map_bing_target_lang(target_lang: &str) -> String {
+    let trimmed = target_lang.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "zh-tw" | "zh-hk" | "zh-hant" => "zh-Hant".to_string(),
+        _ if lower.starts_with("zh") => "zh-Hans".to_string(),
+        _ if trimmed.is_empty() => "zh-Hans".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// 从必应翻译页面 HTML 中提取 IG、IID 与 params_AbusePreventionHelper 鉴权参数
+fn parse_bing_translator_html(html: &str) -> Result<(String, String, String, String, i64), String> {
+    // 1. 提取独立的 IG:"..."（避开 BIG:"..." 等误匹配）
+    let ig = {
+        let marker = "IG:\"";
+        let mut found = None;
+        let mut search_from = 0usize;
+        while let Some(rel) = html[search_from..].find(marker) {
+            let abs = search_from + rel;
+            let boundary_ok = abs == 0
+                || !html[..abs]
+                    .chars()
+                    .next_back()
+                    .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                    .unwrap_or(false);
+            let value_start = abs + marker.len();
+            if boundary_ok {
+                if let Some(end) = html[value_start..].find('"') {
+                    let val = html[value_start..value_start + end].trim();
+                    if val.len() >= 16
+                        && val.len() <= 64
+                        && val.chars().all(|c| c.is_ascii_hexdigit())
+                    {
+                        found = Some(val.to_string());
+                        break;
+                    }
                 }
+            }
+            search_from = value_start;
+        }
+        found.ok_or_else(|| "Bing HTML missing valid IG".to_string())?
+    };
+
+    // 2. 提取 IID（优先匹配 rich_tta 容器，其次回退页面内首个 translator.*）
+    let extract_translator_iid = |slice: &str| -> Option<String> {
+        let mut cursor = slice;
+        while let Some(pos) = cursor.find("data-iid=\"") {
+            let after = &cursor[pos + "data-iid=\"".len()..];
+            if let Some(end) = after.find('"') {
+                let candidate = &after[..end];
+                if candidate.starts_with("translator.")
+                    && candidate.len() <= 32
+                    && candidate
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+                {
+                    return Some(candidate.to_string());
+                }
+                cursor = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+        None
+    };
+
+    let iid = html
+        .find("id=\"rich_tta\"")
+        .and_then(|pos| {
+            let start = pos.saturating_sub(240);
+            let mut safe_start = start;
+            while safe_start < pos && !html.is_char_boundary(safe_start) {
+                safe_start += 1;
+            }
+            let mut safe_end = (pos + 240).min(html.len());
+            while safe_end < html.len() && !html.is_char_boundary(safe_end) {
+                safe_end += 1;
+            }
+            extract_translator_iid(&html[safe_start..safe_end])
+        })
+        .or_else(|| extract_translator_iid(html))
+        .unwrap_or_else(|| "translator.5028".to_string());
+
+    // 3. 精确匹配赋值语句 params_AbusePreventionHelper = [key,"token",ttl]
+    let mut abuse_parsed: Option<(String, String, i64)> = None;
+    let mut search_from = 0usize;
+    let needle = "params_AbusePreventionHelper";
+    while let Some(rel) = html[search_from..].find(needle) {
+        let after_pos = search_from + rel + needle.len();
+        let rest = html[after_pos..].trim_start();
+        if let Some(after_eq) = rest.strip_prefix('=') {
+            let after_eq = after_eq.trim_start();
+            if let Some(after_lb) = after_eq.strip_prefix('[') {
+                if let Some(rb) = after_lb.find(']') {
+                    let inner = &after_lb[..rb];
+                    let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+                    if parts.len() >= 2 {
+                        let key = parts[0].trim_matches('"').trim();
+                        let token = parts[1].trim_matches('"').trim();
+                        let ttl_ms = parts
+                            .get(2)
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(3_600_000);
+                        if !key.is_empty()
+                            && key.chars().all(|c| c.is_ascii_digit())
+                            && !token.is_empty()
+                            && token.len() <= 256
+                        {
+                            abuse_parsed = Some((key.to_string(), token.to_string(), ttl_ms));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        search_from = after_pos;
+    }
+
+    let (key, token, ttl_ms) =
+        abuse_parsed.ok_or_else(|| "Bing HTML missing params_AbusePreventionHelper".to_string())?;
+
+    Ok((ig, iid, key, token, ttl_ms))
+}
+
+/// 将单批文本再按必应单次请求字符上限拆分，避免超过 1000 字符被截断或报错
+fn pack_bing_subbatches(texts: &[String], max_chars: usize) -> Vec<Vec<usize>> {
+    let mut subbatches: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_chars: usize = 0;
+
+    for (idx, text) in texts.iter().enumerate() {
+        let len = text.chars().count();
+        let extra = if current.is_empty() { len } else { len + 1 };
+        if !current.is_empty() && current_chars + extra > max_chars {
+            subbatches.push(current);
+            current = Vec::new();
+            current_chars = 0;
+        }
+        current_chars += if current.is_empty() { len } else { len + 1 };
+        current.push(idx);
+    }
+
+    if !current.is_empty() {
+        subbatches.push(current);
+    }
+    subbatches
+}
+
+#[derive(Debug)]
+enum BingCallError {
+    Cancelled,
+    RateLimited(String),
+    Unauthorized(String),
+    Other(String),
+}
+
+impl BingCallError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Cancelled => TRANSLATE_CANCELLED_ERR.to_string(),
+            Self::RateLimited(m) | Self::Unauthorized(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+async fn fetch_bing_auth_session(
+    client: &reqwest::Client,
+    timeout_ms: u64,
+) -> Result<BingAuthSession, String> {
+    let res = client
+        .get("https://cn.bing.com/translator")
+        .timeout(std::time::Duration::from_millis(timeout_ms))
+        .header("User-Agent", TRANSLATE_UA)
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+        .send()
+        .await
+        .map_err(|e| format!("Bing page network error: {}", e))?;
+
+    let status = res.status();
+    let final_url = res.url().clone();
+    let base_url = match final_url.host_str() {
+        Some(host) => format!("{}://{}", final_url.scheme(), host),
+        None => "https://cn.bing.com".to_string(),
+    };
+    let referer_url = final_url.as_str().to_string();
+
+    let cookie_header = res
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|raw| raw.split(';').next())
+        .map(|kv| kv.trim())
+        .filter(|kv| !kv.is_empty() && kv.contains('='))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    let html = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Bing page HTTP {}", status));
+    }
+
+    let (ig, iid, key, token, ttl_ms) = parse_bing_translator_html(&html)?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let safe_ttl_ms = (ttl_ms.min(3_600_000) - 60_000).max(120_000);
+
+    Ok(BingAuthSession {
+        base_url,
+        referer_url,
+        ig,
+        iid,
+        key,
+        token,
+        cookie_header,
+        expires_at_ms: now_ms + safe_ttl_ms,
+        sfx: 1,
+    })
+}
+
+async fn get_or_refresh_bing_session(
+    use_proxy: bool,
+    client: &reqwest::Client,
+    force_refresh: bool,
+    cancel: &TranslationCancelToken,
+) -> Result<BingAuthSession, BingCallError> {
+    let cache = bing_session_cache(use_proxy);
+    let mut guard = run_cancellable(cancel, async { Ok(cache.lock().await) })
+        .await
+        .map_err(|_| BingCallError::Cancelled)?;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if !force_refresh {
+        if let Some(session) = guard.as_mut() {
+            if now_ms < session.expires_at_ms {
+                session.sfx = session.sfx.saturating_add(1);
+                return Ok(session.clone());
             }
         }
     }
 
-    if translated.is_empty() {
-        Err("Empty translation from Google".to_string())
-    } else {
-        Ok(translated)
+    let fresh = run_cancellable(cancel, fetch_bing_auth_session(client, 4500))
+        .await
+        .map_err(|e| {
+            if e == TRANSLATE_CANCELLED_ERR {
+                BingCallError::Cancelled
+            } else {
+                BingCallError::Other(e)
+            }
+        })?;
+    *guard = Some(fresh.clone());
+    Ok(fresh)
+}
+
+async fn clear_bing_session_cache(use_proxy: bool) {
+    let mut guard = bing_session_cache(use_proxy).lock().await;
+    *guard = None;
+}
+
+async fn call_bing_ttranslatev3(
+    client: &reqwest::Client,
+    session: &BingAuthSession,
+    text: &str,
+    to_lang: &str,
+    timeout_ms: u64,
+) -> Result<String, BingCallError> {
+    use serde_json::Value;
+
+    let url = format!(
+        "{}/ttranslatev3?isVertical=1&&IG={}&IID={}&SFX={}",
+        session.base_url,
+        urlencoding::encode(&session.ig),
+        urlencoding::encode(&session.iid),
+        session.sfx
+    );
+    let body = format!(
+        "fromLang=auto-detect&to={}&text={}&tryFetchingGenderDebiasedTranslations=true&token={}&key={}",
+        urlencoding::encode(to_lang),
+        urlencoding::encode(text),
+        urlencoding::encode(&session.token),
+        urlencoding::encode(&session.key)
+    );
+
+    let mut req = client
+        .post(&url)
+        .timeout(std::time::Duration::from_millis(timeout_ms))
+        .header("User-Agent", TRANSLATE_UA)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Referer", &session.referer_url)
+        .header("Origin", &session.base_url)
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+    if !session.cookie_header.is_empty() {
+        req = req.header("Cookie", &session.cookie_header);
+    }
+
+    let res = req
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| BingCallError::Other(format!("Bing translate network error: {}", e)))?;
+
+    let status = res.status();
+    let text_response = res.text().await.unwrap_or_default();
+
+    if status.as_u16() == 429 || (status.as_u16() == 401 && text_response.contains("ShowCaptcha")) {
+        return Err(BingCallError::RateLimited(format!(
+            "Bing HTTP {} rate-limited: {}",
+            status, text_response
+        )));
+    }
+    if status.as_u16() == 401 {
+        return Err(BingCallError::Unauthorized(format!(
+            "Bing HTTP 401: {}",
+            text_response
+        )));
+    }
+    if !status.is_success() {
+        return Err(BingCallError::Other(format!(
+            "Bing HTTP {}: {}",
+            status, text_response
+        )));
+    }
+
+    let json: Value = serde_json::from_str(&text_response)
+        .map_err(|e| BingCallError::Other(format!("Bing JSON parse error: {}", e)))?;
+
+    if let Some(translated) = json
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|item| item.get("translations"))
+        .and_then(|t| t.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|tr| tr.get("text"))
+        .and_then(|v| v.as_str())
+    {
+        if !translated.trim().is_empty() {
+            return Ok(translated.to_string());
+        }
+    }
+
+    Err(BingCallError::Other(format!(
+        "Bing invalid response: {}",
+        text_response
+    )))
+}
+
+async fn call_bing_with_token_retry(
+    use_proxy: bool,
+    client: &reqwest::Client,
+    text: &str,
+    to_lang: &str,
+    cancel: &TranslationCancelToken,
+) -> Result<String, BingCallError> {
+    let session = get_or_refresh_bing_session(use_proxy, client, false, cancel).await?;
+    let first = run_cancellable(cancel, async {
+        call_bing_ttranslatev3(client, &session, text, to_lang, 5000)
+            .await
+            .map_err(|e| match e {
+                BingCallError::Cancelled => TRANSLATE_CANCELLED_ERR.to_string(),
+                BingCallError::RateLimited(m) => format!("__RATELIMIT__:{}", m),
+                BingCallError::Unauthorized(m) => format!("__UNAUTH__:{}", m),
+                BingCallError::Other(m) => m,
+            })
+    })
+    .await;
+
+    match first {
+        Ok(out) => Ok(out),
+        Err(e) if e == TRANSLATE_CANCELLED_ERR => Err(BingCallError::Cancelled),
+        Err(e) if e.starts_with("__RATELIMIT__:") => {
+            clear_bing_session_cache(use_proxy).await;
+            Err(BingCallError::RateLimited(
+                e.trim_start_matches("__RATELIMIT__:").to_string(),
+            ))
+        }
+        Err(e) if e.starts_with("__UNAUTH__:") => {
+            // 仅在非风控 401（令牌自然失效）时静默刷新一次令牌重试
+            let fresh = get_or_refresh_bing_session(use_proxy, client, true, cancel).await?;
+            match run_cancellable(cancel, async {
+                call_bing_ttranslatev3(client, &fresh, text, to_lang, 5000)
+                    .await
+                    .map_err(|err| match err {
+                        BingCallError::Cancelled => TRANSLATE_CANCELLED_ERR.to_string(),
+                        BingCallError::RateLimited(m) => format!("__RATELIMIT__:{}", m),
+                        BingCallError::Unauthorized(m) => format!("__UNAUTH__:{}", m),
+                        BingCallError::Other(m) => m,
+                    })
+            })
+            .await
+            {
+                Ok(out) => Ok(out),
+                Err(err) if err == TRANSLATE_CANCELLED_ERR => Err(BingCallError::Cancelled),
+                Err(err) if err.starts_with("__RATELIMIT__:") => {
+                    clear_bing_session_cache(use_proxy).await;
+                    Err(BingCallError::RateLimited(
+                        err.trim_start_matches("__RATELIMIT__:").to_string(),
+                    ))
+                }
+                Err(err) => {
+                    clear_bing_session_cache(use_proxy).await;
+                    Err(BingCallError::Other(err))
+                }
+            }
+        }
+        Err(e) => Err(BingCallError::Other(e)),
     }
 }
 
-async fn translate_chunk_tencent(client: &reqwest::Client, chunk: &str, target_lang: &str) -> Result<String, String> {
+/// 必应多行保真翻译：若多行拼接后译文行数不一致，自动二分拆解确保 Markdown 逐行一一对应
+fn translate_bing_slice_aligned<'a>(
+    use_proxy: bool,
+    client: &'a reqwest::Client,
+    texts: &'a [String],
+    to_lang: &'a str,
+    cancel: &'a TranslationCancelToken,
+    depth: u8,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<String>, BingCallError>> + Send + 'a>> {
+    Box::pin(async move {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cleaned: Vec<String> = texts
+            .iter()
+            .map(|s| s.replace('\r', " ").replace('\n', " "))
+            .collect();
+        let joined = cleaned.join("\n");
+        let translated = call_bing_with_token_retry(use_proxy, client, &joined, to_lang, cancel).await?;
+
+        if texts.len() == 1 {
+            let single = translated
+                .replace("\r\n", "\n")
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Ok(vec![if single.is_empty() { translated } else { single }]);
+        }
+
+        let normalized = translated.replace("\r\n", "\n");
+        let lines: Vec<String> = normalized.split('\n').map(|s| s.to_string()).collect();
+        if lines.len() == texts.len() {
+            return Ok(lines);
+        }
+
+        // 行数错位时二分重试（限制最大递归深度避免长文档放大请求次数）
+        if depth < 3 {
+            let mid = texts.len() / 2;
+            let mut left = translate_bing_slice_aligned(
+                use_proxy,
+                client,
+                &texts[..mid],
+                to_lang,
+                cancel,
+                depth + 1,
+            )
+            .await?;
+            let right = translate_bing_slice_aligned(
+                use_proxy,
+                client,
+                &texts[mid..],
+                to_lang,
+                cancel,
+                depth + 1,
+            )
+            .await?;
+            left.extend(right);
+            return Ok(left);
+        }
+
+        Err(BingCallError::Other(format!(
+            "Bing line alignment mismatch: expected {}, got {}",
+            texts.len(),
+            lines.len()
+        )))
+    })
+}
+
+/// 通道 A：微软必应翻译（国内免代理直连主力源，自动按 900 字切分子批并校验行数对齐）
+async fn translate_batch_bing(
+    use_proxy: bool,
+    texts: &[String],
+    target_lang: &str,
+    cancel: &TranslationCancelToken,
+) -> Result<Vec<String>, BingCallError> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = if use_proxy {
+        translate_proxy_client()
+    } else {
+        translate_direct_client()
+    };
+    let to_lang = map_bing_target_lang(target_lang);
+    let subbatches = pack_bing_subbatches(texts, TRANSLATE_BING_SUBBATCH_CHARS);
+    let mut results = vec![String::new(); texts.len()];
+
+    for sub in subbatches {
+        if cancel.is_cancelled() {
+            return Err(BingCallError::Cancelled);
+        }
+        let slice: Vec<String> = sub.iter().map(|&idx| texts[idx].clone()).collect();
+        let translated = translate_bing_slice_aligned(use_proxy, client, &slice, &to_lang, cancel, 0).await?;
+        for (idx, out) in sub.into_iter().zip(translated.into_iter()) {
+            results[idx] = out;
+        }
+    }
+
+    Ok(results)
+}
+
+async fn run_cancellable<T, F>(
+    cancel: &TranslationCancelToken,
+    fut: F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    if cancel.is_cancelled() {
+        return Err(TRANSLATE_CANCELLED_ERR.to_string());
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.wait_cancelled() => Err(TRANSLATE_CANCELLED_ERR.to_string()),
+        res = fut => res,
+    }
+}
+
+fn unescape_html(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// 判断该行是否为纯 Markdown 结构行（无需翻译，保持原样以保护文档骨架）
+fn is_markdown_preserved_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    // 水平分割线：--- / *** / ___
+    if trimmed.len() >= 3 {
+        let non_ws: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if non_ws.len() >= 3
+            && (non_ws.iter().all(|&c| c == '-')
+                || non_ws.iter().all(|&c| c == '*')
+                || non_ws.iter().all(|&c| c == '_'))
+        {
+            return true;
+        }
+    }
+    // Markdown 表格对齐分隔行：| --- | :---: | ---: |
+    if trimmed.contains('-')
+        && trimmed.contains('|')
+        && trimmed
+            .chars()
+            .all(|c| c == '|' || c == '-' || c == ':' || c.is_whitespace())
+    {
+        return true;
+    }
+    // 纯 HTML 注释行
+    if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+        return true;
+    }
+    // 独立纯 URL 行
+    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && !trimmed.chars().any(|c| c.is_whitespace())
+    {
+        return true;
+    }
+    false
+}
+
+/// 查找匹配的闭合 `)` 索引（支持嵌套括号并跳过 `\)` 转义）
+fn find_matching_paren(bytes: &[u8], open_paren_idx: usize) -> Option<usize> {
+    if open_paren_idx >= bytes.len() || bytes[open_paren_idx] != b'(' {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut k = open_paren_idx + 1;
+    while k < bytes.len() {
+        if bytes[k] == b'\\' && k + 1 < bytes.len() && bytes[k + 1] < 0x80 {
+            k += 2;
+            continue;
+        }
+        if bytes[k] == b'(' {
+            depth += 1;
+        } else if bytes[k] == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(k);
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 按 CommonMark 等长反引号规则查找行内代码跨度闭合位置，返回 (起始反引号数, 闭合后字节偏移)
+fn find_closing_backticks(bytes: &[u8], open_idx: usize) -> Option<(usize, usize)> {
+    if open_idx >= bytes.len() || bytes[open_idx] != b'`' {
+        return None;
+    }
+    let mut tick_len = 0usize;
+    while open_idx + tick_len < bytes.len() && bytes[open_idx + tick_len] == b'`' {
+        tick_len += 1;
+    }
+    let mut k = open_idx + tick_len;
+    while k < bytes.len() {
+        if bytes[k] == b'`' {
+            let mut run = 0usize;
+            while k + run < bytes.len() && bytes[k + run] == b'`' {
+                run += 1;
+            }
+            if run == tick_len {
+                return Some((tick_len, k + run));
+            }
+            k += run;
+        } else {
+            k += 1;
+        }
+    }
+    None
+}
+
+/// 翻译前屏蔽行内代码、链接地址、原生 HTML 标签及裸 URL，防止翻译器篡改反引号或标签引发渲染错乱
+fn mask_markdown_inline_tokens(line: &str) -> (String, Vec<String>) {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut placeholders: Vec<String> = Vec::new();
+    let mut i = 0usize;
+
+    let push_token = |raw: &str, placeholders: &mut Vec<String>, out: &mut String| {
+        let idx = placeholders.len();
+        placeholders.push(raw.to_string());
+        out.push_str("XSHC");
+        out.push_str(&idx.to_string());
+        out.push('X');
+    };
+
+    while i < bytes.len() {
+        // 1. 纯行内代码链接 [`...`](...) 作为原子整体屏蔽，防止路径和链接文本被拆坏
+        if bytes[i] == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+            if let Some((_, tick_end)) = find_closing_backticks(bytes, i + 1) {
+                if tick_end + 1 < bytes.len() && bytes[tick_end] == b']' && bytes[tick_end + 1] == b'(' {
+                    if let Some(close_paren) = find_matching_paren(bytes, tick_end + 1) {
+                        push_token(&line[i..=close_paren], &mut placeholders, &mut out);
+                        i = close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 2. 行内代码跨度 `...` / ``...``
+        if bytes[i] == b'`' {
+            if let Some((_, tick_end)) = find_closing_backticks(bytes, i) {
+                push_token(&line[i..tick_end], &mut placeholders, &mut out);
+                i = tick_end;
+                continue;
+            }
+            // 未闭合的孤立反引号原样保留
+            let mut run = 0usize;
+            while i + run < bytes.len() && bytes[i + run] == b'`' {
+                run += 1;
+            }
+            out.push_str(&line[i..i + run]);
+            i += run;
+            continue;
+        }
+
+        // 3. Markdown 链接/图片目标地址 ](...)：保留链接文字可翻译，仅保护括号内目标地址
+        if bytes[i] == b']' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            if let Some(close_paren) = find_matching_paren(bytes, i + 1) {
+                let target = &line[i + 2..close_paren];
+                out.push_str("](");
+                if !target.is_empty() {
+                    push_token(target, &mut placeholders, &mut out);
+                }
+                out.push(')');
+                i = close_paren + 1;
+                continue;
+            }
+        }
+
+        // 4. 行内原生 HTML 注释 <!-- ... --> 与良构标签 </?[A-Za-z][^<\n]{0,220}>
+        if bytes[i] == b'<' {
+            if line[i..].starts_with("<!--") {
+                if let Some(close_rel) = line[i + 4..].find("-->") {
+                    let end = i + 4 + close_rel + 3;
+                    push_token(&line[i..end], &mut placeholders, &mut out);
+                    i = end;
+                    continue;
+                }
+            } else {
+                let mut j = i + 1;
+                if j < bytes.len() && bytes[j] == b'/' {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                    let mut tag_name_end = j + 1;
+                    while tag_name_end < bytes.len()
+                        && (bytes[tag_name_end].is_ascii_alphanumeric()
+                            || bytes[tag_name_end] == b'-'
+                            || bytes[tag_name_end] == b':')
+                    {
+                        tag_name_end += 1;
+                    }
+                    let boundary_valid = tag_name_end < bytes.len()
+                        && matches!(bytes[tag_name_end], b'>' | b'/' | b' ' | b'\t');
+                    if boundary_valid {
+                        let scan_limit = (i + 224).min(bytes.len());
+                        let mut k = tag_name_end;
+                        let mut gt_pos = None;
+                        while k < scan_limit {
+                            if bytes[k] == b'<' || bytes[k] == b'\n' {
+                                break;
+                            }
+                            if bytes[k] == b'>' {
+                                gt_pos = Some(k);
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if let Some(gt) = gt_pos {
+                            push_token(&line[i..=gt], &mut placeholders, &mut out);
+                            i = gt + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. 裸 URL (http:// 或 https://)
+        if (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && (line[i..].starts_with("http://") || line[i..].starts_with("https://"))
+        {
+            let mut url_end = i;
+            while url_end < bytes.len() {
+                let b = bytes[url_end];
+                if b >= 0x80
+                    || b.is_ascii_whitespace()
+                    || matches!(
+                        b,
+                        b'<' | b'>' | b'"' | b'\'' | b'(' | b')' | b'[' | b']' | b'{' | b'}'
+                    )
+                {
+                    break;
+                }
+                url_end += 1;
+            }
+            while url_end > i + 8
+                && matches!(
+                    bytes[url_end - 1],
+                    b'.' | b',' | b';' | b':' | b'!' | b'?'
+                )
+            {
+                url_end -= 1;
+            }
+            if url_end > i + 8 {
+                push_token(&line[i..url_end], &mut placeholders, &mut out);
+                i = url_end;
+                continue;
+            }
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, placeholders)
+}
+
+/// 判断经过行内占位符屏蔽后，该行是否仍存在可翻译的自然语言字母/汉字
+fn has_translatable_content_after_mask(masked: &str) -> bool {
+    let bytes = masked.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 6 <= bytes.len()
+            && &bytes[i..i + 4] == b"XSHC"
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut k = i + 4;
+            let num_start = k;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k > num_start
+                && k < bytes.len()
+                && bytes[k] == b'X'
+                && (k + 1 == bytes.len() || !bytes[k + 1].is_ascii_alphanumeric())
+            {
+                i = k + 1;
+                continue;
+            }
+        }
+
+        let ch = masked[i..].chars().next().unwrap();
+        if ch.is_alphabetic() {
+            return true;
+        }
+        i += ch.len_utf8();
+    }
+    false
+}
+
+/// 单次线性扫描还原 XSHC{idx}X 占位符（兼容大小写与偶发插空格，杜绝多位数索引互串与二次替换）
+fn restore_markdown_inline_tokens(text: &str, placeholders: &[String]) -> String {
+    if placeholders.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if i + 6 <= bytes.len()
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"XSHC")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut k = i + 4;
+            if k < bytes.len() && bytes[k] == b' ' {
+                k += 1;
+            }
+            let num_start = k;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            let num_end = k;
+            if num_end > num_start {
+                if k < bytes.len() && bytes[k] == b' ' {
+                    k += 1;
+                }
+                if k < bytes.len()
+                    && matches!(bytes[k], b'X' | b'x')
+                    && (k + 1 == bytes.len() || !bytes[k + 1].is_ascii_alphanumeric())
+                {
+                    if let Ok(idx) = text[num_start..num_end].parse::<usize>() {
+                        if let Some(original) = placeholders.get(idx) {
+                            out.push_str(original);
+                            i = k + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// 按 Unicode 字符数将超长单行安全拆分为多个子段，避免破坏 UTF-8 边界、英文单词或占位符
+fn split_long_line_chars(line: &str, max_chars: usize) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= max_chars {
+        return vec![line.to_string()];
+    }
+
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let soft_min = (max_chars * 2) / 3;
+
+    while start < chars.len() {
+        let remaining = chars.len() - start;
+        if remaining <= max_chars {
+            let tail: String = chars[start..].iter().collect();
+            if !tail.is_empty() {
+                parts.push(tail);
+            }
+            break;
+        }
+
+        let hard_end = start + max_chars;
+        let search_from = start + soft_min;
+        let mut split_pos = None;
+
+        // 优先在句末标点切分，其次在逗号或空白处切分
+        for idx in (search_from..hard_end).rev() {
+            let c = chars[idx];
+            if matches!(c, '。' | '！' | '？' | '.' | '!' | '?' | '；' | ';') {
+                split_pos = Some(idx + 1);
+                break;
+            }
+        }
+        if split_pos.is_none() {
+            for idx in (search_from..hard_end).rev() {
+                let c = chars[idx];
+                if matches!(c, '，' | ',' | ' ' | '\t') {
+                    split_pos = Some(idx + 1);
+                    break;
+                }
+            }
+        }
+
+        let mut end = split_pos.unwrap_or(hard_end);
+        // 避免在超长英文词或 XSHC{n}X 占位符正中间截断
+        if end < chars.len()
+            && chars[end - 1].is_ascii_alphanumeric()
+            && chars[end].is_ascii_alphanumeric()
+        {
+            let mut safe_end = end;
+            while safe_end > start && chars[safe_end - 1].is_ascii_alphanumeric() {
+                safe_end -= 1;
+            }
+            if safe_end > start {
+                end = safe_end;
+            }
+        }
+        let seg: String = chars[start..end].iter().collect();
+        if !seg.is_empty() {
+            parts.push(seg);
+        }
+        start = end;
+    }
+
+    parts
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TranslateUnit {
+    line_idx: usize,
+    text: String,
+}
+
+/// 将 Markdown 文档拆解为“原始行骨架 + 待翻译单元列表 + 每行占位符表”（保留代码块、空行、表格分隔行、行内代码与链接）
+fn split_markdown_for_translation(
+    text: &str,
+) -> (
+    Vec<String>,
+    Vec<TranslateUnit>,
+    std::collections::HashMap<usize, Vec<String>>,
+) {
+    let normalized = text.replace("\r\n", "\n");
+    let raw_lines: Vec<String> = normalized.split('\n').map(|s| s.to_string()).collect();
+    let mut units: Vec<TranslateUnit> = Vec::new();
+    let mut line_placeholders: std::collections::HashMap<usize, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut fence_marker: Option<char> = None;
+
+    for (line_idx, line) in raw_lines.iter().enumerate() {
+        let trimmed = line.trim();
+
+        // 识别围栏代码块边界（``` 或 ~~~）
+        if let Some(marker) = fence_marker {
+            if (marker == '`' && trimmed.starts_with("```"))
+                || (marker == '~' && trimmed.starts_with("~~~"))
+            {
+                fence_marker = None;
+            }
+            continue;
+        } else if trimmed.starts_with("```") {
+            fence_marker = Some('`');
+            continue;
+        } else if trimmed.starts_with("~~~") {
+            fence_marker = Some('~');
+            continue;
+        }
+
+        if is_markdown_preserved_line(trimmed) {
+            continue;
+        }
+
+        let (masked, placeholders) = mask_markdown_inline_tokens(line);
+        if !has_translatable_content_after_mask(&masked) {
+            continue;
+        }
+        if !placeholders.is_empty() {
+            line_placeholders.insert(line_idx, placeholders);
+        }
+
+        for part in split_long_line_chars(&masked, TRANSLATE_MAX_UNIT_CHARS) {
+            if !part.trim().is_empty() {
+                units.push(TranslateUnit {
+                    line_idx,
+                    text: part,
+                });
+            }
+        }
+    }
+
+    (raw_lines, units, line_placeholders)
+}
+
+/// 将待翻译单元按条目数与字符数上限打包为批次索引，降低 HTTP 请求次数
+fn pack_translation_batches(units: &[TranslateUnit]) -> Vec<Vec<usize>> {
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut current_batch: Vec<usize> = Vec::new();
+    let mut current_chars: usize = 0;
+
+    for (idx, unit) in units.iter().enumerate() {
+        let len = unit.text.chars().count();
+        if !current_batch.is_empty()
+            && (current_batch.len() >= TRANSLATE_MAX_BATCH_ITEMS
+                || current_chars + len > TRANSLATE_MAX_BATCH_CHARS)
+        {
+            batches.push(current_batch);
+            current_batch = Vec::new();
+            current_chars = 0;
+        }
+        current_batch.push(idx);
+        current_chars += len;
+    }
+
+    if !current_batch.is_empty() {
+        batches.push(current_batch);
+    }
+
+    batches
+}
+
+/// 将翻译后的单元无缝重组回原始 Markdown 行结构（同步还原行内占位符并保持换行一致）
+fn reassemble_markdown_lines(
+    raw_lines: &[String],
+    units: &[TranslateUnit],
+    translated_units: &[Option<String>],
+    line_placeholders: &std::collections::HashMap<usize, Vec<String>>,
+) -> String {
+    let mut by_line: std::collections::HashMap<usize, Vec<String>> = std::collections::HashMap::new();
+    for (idx, unit) in units.iter().enumerate() {
+        let text = translated_units
+            .get(idx)
+            .and_then(|o| o.as_ref())
+            .cloned()
+            .unwrap_or_else(|| unit.text.clone());
+        by_line.entry(unit.line_idx).or_default().push(text);
+    }
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(raw_lines.len());
+    for (line_idx, raw_line) in raw_lines.iter().enumerate() {
+        if let Some(parts) = by_line.get(&line_idx) {
+            let mut merged = String::new();
+            for part in parts {
+                if !merged.is_empty() {
+                    let prev_ascii_alnum = merged
+                        .chars()
+                        .last()
+                        .map(|c| c.is_ascii_alphanumeric())
+                        .unwrap_or(false);
+                    let next_ascii_alnum = part
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_alphanumeric())
+                        .unwrap_or(false);
+                    if prev_ascii_alnum && next_ascii_alnum {
+                        merged.push(' ');
+                    }
+                }
+                merged.push_str(part);
+            }
+            let restored = if let Some(placeholders) = line_placeholders.get(&line_idx) {
+                restore_markdown_inline_tokens(&merged, placeholders)
+            } else {
+                merged
+            };
+            out_lines.push(restored);
+        } else {
+            out_lines.push(raw_line.clone());
+        }
+    }
+
+    out_lines.join("\n")
+}
+
+/// 通道 1：Google translate_a/t 原生多条数组批量接口（一次请求返回与输入一一对应的数组，保真度最高）
+async fn translate_batch_google_t(
+    client: &reqwest::Client,
+    texts: &[String],
+    target_lang: &str,
+    timeout_ms: u64,
+) -> Result<Vec<String>, String> {
     use serde_json::Value;
 
-    let tgt = if target_lang.starts_with("zh") { "zh" } else { target_lang };
+    let url = format!(
+        "https://translate.googleapis.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl={}",
+        urlencoding::encode(target_lang)
+    );
+    let body = texts
+        .iter()
+        .map(|t| format!("q={}", urlencoding::encode(t)))
+        .collect::<Vec<_>>()
+        .join("&");
 
-    let url = "https://transmart.qq.com/api/imt";
+    let res = client
+        .post(&url)
+        .timeout(std::time::Duration::from_millis(timeout_ms))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Google batch network error: {}", e))?;
+
+    let status = res.status();
+    let text_response = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Google batch HTTP {}: {}", status, text_response));
+    }
+
+    let json: Value = serde_json::from_str(&text_response)
+        .map_err(|e| format!("Google batch JSON parse error: {}", e))?;
+
+    // 兼容三种返回结构：[["译文","src"], ...] | ["译文1", "译文2"] | "单条译文"
+    let mut results = Vec::with_capacity(texts.len());
+    if let Some(arr) = json.as_array() {
+        // 特殊情况：单条输入有时返回 ["译文", "src"] 扁平二元组
+        if texts.len() == 1
+            && arr.len() == 2
+            && arr[0].is_string()
+            && arr[1].is_string()
+        {
+            results.push(arr[0].as_str().unwrap_or_default().to_string());
+        } else if arr.len() == texts.len() {
+            for item in arr {
+                if let Some(pair) = item.as_array() {
+                    if let Some(s) = pair.first().and_then(|v| v.as_str()) {
+                        results.push(s.to_string());
+                    } else {
+                        return Err("Google batch array element missing string".to_string());
+                    }
+                } else if let Some(s) = item.as_str() {
+                    results.push(s.to_string());
+                } else {
+                    return Err("Google batch unexpected element type".to_string());
+                }
+            }
+        } else {
+            return Err(format!(
+                "Google batch count mismatch: expected {}, got {}",
+                texts.len(),
+                arr.len()
+            ));
+        }
+    } else if texts.len() == 1 {
+        if let Some(s) = json.as_str() {
+            results.push(s.to_string());
+        } else {
+            return Err("Google batch unexpected single JSON".to_string());
+        }
+    } else {
+        return Err("Google batch response is not array".to_string());
+    }
+
+    if results.len() == texts.len() && results.iter().any(|s| !s.trim().is_empty()) {
+        Ok(results)
+    } else {
+        Err("Google batch empty translation".to_string())
+    }
+}
+
+/// 通道 2：腾讯交互翻译原生 text_list 批量接口（国内无代理直连主力源）
+async fn translate_batch_tencent(
+    client: &reqwest::Client,
+    texts: &[String],
+    target_lang: &str,
+) -> Result<Vec<String>, String> {
+    use serde_json::Value;
+
+    let tgt = if target_lang.starts_with("zh") {
+        "zh"
+    } else {
+        target_lang
+    };
+
     let payload = serde_json::json!({
         "header": {
             "fn": "auto_translation",
-            "client_key": "browser-chrome-122.0.0-Mac_OS"
+            "client_key": "browser-chrome-126.0.0-Mac_OS"
         },
         "type": "plain",
         "model_category": "normal",
         "source": {
             "lang": "auto",
-            "text_list": [chunk]
+            "text_list": texts
         },
         "target": {
             "lang": tgt
@@ -2431,57 +3893,113 @@ async fn translate_chunk_tencent(client: &reqwest::Client, chunk: &str, target_l
     });
 
     let res = client
-        .post(url)
-        .timeout(std::time::Duration::from_millis(3000))
+        .post("https://transmart.qq.com/api/imt")
+        .timeout(std::time::Duration::from_millis(3500))
         .json(&payload)
-        .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+        .header("User-Agent", TRANSLATE_UA)
         .send()
         .await
         .map_err(|e| format!("Tencent network error: {}", e))?;
 
     let status = res.status();
     let text_response = res.text().await.unwrap_or_default();
-
     if !status.is_success() {
-        return Err(format!("Tencent status {}: {}", status, text_response));
+        return Err(format!("Tencent HTTP {}: {}", status, text_response));
     }
 
     let json: Value = serde_json::from_str(&text_response)
-        .map_err(|e| format!("Failed to parse Tencent JSON: {}", e))?;
+        .map_err(|e| format!("Tencent JSON parse error: {}", e))?;
 
     if let Some(list) = json["auto_translation"].as_array() {
-        let mut translated = String::new();
-        for item in list {
-            if let Some(s) = item.as_str() {
-                translated.push_str(s);
+        if list.len() == texts.len() {
+            let results: Vec<String> = list
+                .iter()
+                .map(|v| v.as_str().unwrap_or_default().to_string())
+                .collect();
+            if results.iter().any(|s| !s.trim().is_empty()) {
+                return Ok(results);
             }
-        }
-        if !translated.is_empty() {
-            return Ok(translated);
         }
     }
 
-    Err(format!("Tencent response missing translation: {}", text_response))
+    Err(format!("Tencent invalid response: {}", text_response))
 }
 
-async fn translate_chunk_mymemory(client: &reqwest::Client, chunk: &str, target_lang: &str) -> Result<String, String> {
+/// 单条 Google client=gtx 接口（供批量接口偶发限流时兜底）
+async fn translate_single_google_gtx(
+    client: &reqwest::Client,
+    chunk: &str,
+    target_lang: &str,
+) -> Result<String, String> {
     use serde_json::Value;
 
-    // MyMemory 目标语言映射 (如 zh-CN, en, ja, ko)
-    let lang_pair = if target_lang.starts_with("zh") {
-        "autodetect|zh-CN"
-    } else {
-        &format!("autodetect|{}", target_lang)
-    };
-
-    let url = "https://api.mymemory.translated.net/get";
-    let body = format!("q={}&langpair={}", urlencoding::encode(chunk), lang_pair);
+    let url = format!(
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={}&dt=t",
+        urlencoding::encode(target_lang)
+    );
+    let body = format!("q={}", urlencoding::encode(chunk));
 
     let res = client
-        .post(url)
-        .timeout(std::time::Duration::from_millis(2500))
+        .post(&url)
+        .timeout(std::time::Duration::from_millis(4000))
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Google gtx network error: {}", e))?;
+
+    let status = res.status();
+    let text_response = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Google gtx HTTP {}: {}", status, text_response));
+    }
+
+    let json: Value = serde_json::from_str(&text_response)
+        .map_err(|e| format!("Google gtx JSON parse error: {}", e))?;
+
+    let mut translated = String::new();
+    if let Some(sentences) = json.as_array().and_then(|a| a.first()).and_then(|v| v.as_array()) {
+        for sentence in sentences {
+            if let Some(part) = sentence.get(0).and_then(|v| v.as_str()) {
+                translated.push_str(part);
+            }
+        }
+    }
+
+    if translated.is_empty() {
+        Err("Empty translation from Google gtx".to_string())
+    } else {
+        Ok(translated)
+    }
+}
+
+/// 单条 MyMemory 接口（跨网络免代理最终保底）
+async fn translate_single_mymemory(
+    client: &reqwest::Client,
+    chunk: &str,
+    target_lang: &str,
+) -> Result<String, String> {
+    use serde_json::Value;
+
+    let lang_pair = if target_lang.starts_with("zh") {
+        "autodetect|zh-CN".to_string()
+    } else {
+        format!("autodetect|{}", target_lang)
+    };
+
+    let body = format!("q={}&langpair={}", urlencoding::encode(chunk), lang_pair);
+    let res = client
+        .post("https://api.mymemory.translated.net/get")
+        .timeout(std::time::Duration::from_millis(4000))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        )
         .body(body)
         .send()
         .await
@@ -2489,152 +4007,629 @@ async fn translate_chunk_mymemory(client: &reqwest::Client, chunk: &str, target_
 
     let status = res.status();
     let text_response = res.text().await.unwrap_or_default();
-
     if !status.is_success() {
-        return Err(format!("MyMemory status {}: {}", status, text_response));
+        return Err(format!("MyMemory HTTP {}: {}", status, text_response));
     }
 
     let json: Value = serde_json::from_str(&text_response)
-        .map_err(|e| format!("Failed to parse MyMemory JSON: {}", e))?;
+        .map_err(|e| format!("MyMemory JSON parse error: {}", e))?;
 
     if let Some(translated_text) = json["responseData"]["translatedText"].as_str() {
-        if !translated_text.is_empty() 
-            && !translated_text.starts_with("MYMEMORY WARNING:") 
-            && !translated_text.contains("QUERY LENGTH LIMIT") 
+        if !translated_text.is_empty()
+            && !translated_text.starts_with("MYMEMORY WARNING:")
+            && !translated_text.contains("QUERY LENGTH LIMIT")
         {
             return Ok(unescape_html(translated_text));
         }
     }
 
-    Err(format!("MyMemory response invalid: {}", text_response))
+    Err(format!("MyMemory invalid response: {}", text_response))
+}
+
+/// 执行单个已锁定通道的批量翻译（网络/超时错误不原地重试，立即清锁冷却并切换）
+async fn try_single_provider(
+    provider: TranslateProvider,
+    texts: &[String],
+    target_lang: &str,
+    cancel: &TranslationCancelToken,
+) -> Result<Vec<String>, String> {
+    let proxy_client = translate_proxy_client();
+    let direct_client = translate_direct_client();
+
+    match provider {
+        TranslateProvider::None => Err("No preferred provider".to_string()),
+        TranslateProvider::BingDirect => {
+            match translate_batch_bing(false, texts, target_lang, cancel).await {
+                Ok(res) => {
+                    mark_provider_ok(&BING_DIRECT_COOLDOWN_UNTIL);
+                    Ok(res)
+                }
+                Err(BingCallError::Cancelled) => Err(TRANSLATE_CANCELLED_ERR.to_string()),
+                Err(BingCallError::RateLimited(err)) => {
+                    eprintln!("[Translate] Bing(direct) rate-limited: {}", err);
+                    clear_preferred_provider_if(TranslateProvider::BingDirect);
+                    mark_provider_cooldown(
+                        &BING_DIRECT_COOLDOWN_UNTIL,
+                        TRANSLATE_BING_RATELIMIT_COOLDOWN_SECS,
+                    );
+                    Err(err)
+                }
+                Err(err) => {
+                    let msg = err.into_message();
+                    eprintln!("[Translate] Bing(direct) failed: {}", msg);
+                    clear_preferred_provider_if(TranslateProvider::BingDirect);
+                    mark_provider_cooldown(
+                        &BING_DIRECT_COOLDOWN_UNTIL,
+                        TRANSLATE_PROVIDER_COOLDOWN_SECS,
+                    );
+                    Err(msg)
+                }
+            }
+        }
+        TranslateProvider::BingProxy => {
+            match translate_batch_bing(true, texts, target_lang, cancel).await {
+                Ok(res) => {
+                    mark_provider_ok(&BING_PROXY_COOLDOWN_UNTIL);
+                    Ok(res)
+                }
+                Err(BingCallError::Cancelled) => Err(TRANSLATE_CANCELLED_ERR.to_string()),
+                Err(BingCallError::RateLimited(err)) => {
+                    eprintln!("[Translate] Bing(proxy) rate-limited: {}", err);
+                    clear_preferred_provider_if(TranslateProvider::BingProxy);
+                    mark_provider_cooldown(
+                        &BING_PROXY_COOLDOWN_UNTIL,
+                        TRANSLATE_BING_RATELIMIT_COOLDOWN_SECS,
+                    );
+                    Err(err)
+                }
+                Err(err) => {
+                    let msg = err.into_message();
+                    eprintln!("[Translate] Bing(proxy) failed: {}", msg);
+                    clear_preferred_provider_if(TranslateProvider::BingProxy);
+                    mark_provider_cooldown(
+                        &BING_PROXY_COOLDOWN_UNTIL,
+                        TRANSLATE_PROVIDER_COOLDOWN_SECS,
+                    );
+                    Err(msg)
+                }
+            }
+        }
+        TranslateProvider::GoogleProxy => {
+            for attempt in 0..2 {
+                match run_cancellable(
+                    cancel,
+                    translate_batch_google_t(proxy_client, texts, target_lang, 4500),
+                )
+                .await
+                {
+                    Ok(res) => {
+                        mark_provider_ok(&GOOGLE_PROXY_COOLDOWN_UNTIL);
+                        return Ok(res);
+                    }
+                    Err(e) if e == TRANSLATE_CANCELLED_ERR => return Err(e),
+                    Err(err) => {
+                        // 仅对明确到达服务端后的瞬时 HTTP 5xx 做 1 次重试，超时/网络阻断绝不原地重试
+                        if attempt == 0 && err.contains("HTTP 5") {
+                            continue;
+                        }
+                        eprintln!("[Translate] Google(proxy) failed: {}", err);
+                        clear_preferred_provider_if(TranslateProvider::GoogleProxy);
+                        mark_provider_cooldown(
+                            &GOOGLE_PROXY_COOLDOWN_UNTIL,
+                            TRANSLATE_PROVIDER_COOLDOWN_SECS,
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+            Err("Google(proxy) failed".to_string())
+        }
+        TranslateProvider::GoogleDirect => {
+            for attempt in 0..2 {
+                match run_cancellable(
+                    cancel,
+                    translate_batch_google_t(direct_client, texts, target_lang, 3500),
+                )
+                .await
+                {
+                    Ok(res) => {
+                        mark_provider_ok(&GOOGLE_DIRECT_COOLDOWN_UNTIL);
+                        return Ok(res);
+                    }
+                    Err(e) if e == TRANSLATE_CANCELLED_ERR => return Err(e),
+                    Err(err) => {
+                        if attempt == 0 && err.contains("HTTP 5") {
+                            continue;
+                        }
+                        eprintln!("[Translate] Google(direct) failed: {}", err);
+                        clear_preferred_provider_if(TranslateProvider::GoogleDirect);
+                        mark_provider_cooldown(
+                            &GOOGLE_DIRECT_COOLDOWN_UNTIL,
+                            TRANSLATE_PROVIDER_COOLDOWN_SECS,
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+            Err("Google(direct) failed".to_string())
+        }
+    }
+}
+
+/// 尝试微软必应通道族（优先直连免代理以保持干净 IP，网络不通时再尝试代理）
+async fn try_bing_family(
+    texts: &[String],
+    target_lang: &str,
+    cancel: &TranslationCancelToken,
+    force_allow: bool,
+) -> Result<(TranslateProvider, Vec<String>), String> {
+    let mut last_err = "Bing unavailable".to_string();
+
+    if force_allow || is_provider_ready(&BING_DIRECT_COOLDOWN_UNTIL) {
+        match translate_batch_bing(false, texts, target_lang, cancel).await {
+            Ok(res) => {
+                mark_provider_ok(&BING_DIRECT_COOLDOWN_UNTIL);
+                return Ok((TranslateProvider::BingDirect, res));
+            }
+            Err(BingCallError::Cancelled) => return Err(TRANSLATE_CANCELLED_ERR.to_string()),
+            Err(BingCallError::RateLimited(err)) => {
+                eprintln!("[Translate] Bing(direct) rate-limited: {}", err);
+                mark_provider_cooldown(
+                    &BING_DIRECT_COOLDOWN_UNTIL,
+                    TRANSLATE_BING_RATELIMIT_COOLDOWN_SECS,
+                );
+                // 触发风控限流时立即退出必应族，避免反复请求加剧封控
+                return Err(err);
+            }
+            Err(err) => {
+                let msg = err.into_message();
+                eprintln!("[Translate] Bing(direct) failed: {}", msg);
+                mark_provider_cooldown(
+                    &BING_DIRECT_COOLDOWN_UNTIL,
+                    TRANSLATE_PROVIDER_COOLDOWN_SECS,
+                );
+                last_err = msg;
+            }
+        }
+    }
+
+    if force_allow || is_provider_ready(&BING_PROXY_COOLDOWN_UNTIL) {
+        match translate_batch_bing(true, texts, target_lang, cancel).await {
+            Ok(res) => {
+                mark_provider_ok(&BING_PROXY_COOLDOWN_UNTIL);
+                return Ok((TranslateProvider::BingProxy, res));
+            }
+            Err(BingCallError::Cancelled) => return Err(TRANSLATE_CANCELLED_ERR.to_string()),
+            Err(BingCallError::RateLimited(err)) => {
+                eprintln!("[Translate] Bing(proxy) rate-limited: {}", err);
+                mark_provider_cooldown(
+                    &BING_PROXY_COOLDOWN_UNTIL,
+                    TRANSLATE_BING_RATELIMIT_COOLDOWN_SECS,
+                );
+                return Err(err);
+            }
+            Err(err) => {
+                let msg = err.into_message();
+                eprintln!("[Translate] Bing(proxy) failed: {}", msg);
+                mark_provider_cooldown(
+                    &BING_PROXY_COOLDOWN_UNTIL,
+                    TRANSLATE_PROVIDER_COOLDOWN_SECS,
+                );
+                last_err = msg;
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+/// 尝试 Google translate_a/t 通道族（先系统代理、后直连，超时绝不原地重试）
+async fn try_google_family(
+    texts: &[String],
+    target_lang: &str,
+    cancel: &TranslationCancelToken,
+    force_allow: bool,
+) -> Result<(TranslateProvider, Vec<String>), String> {
+    let proxy_client = translate_proxy_client();
+    let direct_client = translate_direct_client();
+    let mut last_err = "Google unavailable".to_string();
+
+    if force_allow || is_provider_ready(&GOOGLE_PROXY_COOLDOWN_UNTIL) {
+        match run_cancellable(
+            cancel,
+            translate_batch_google_t(proxy_client, texts, target_lang, 4500),
+        )
+        .await
+        {
+            Ok(res) => {
+                mark_provider_ok(&GOOGLE_PROXY_COOLDOWN_UNTIL);
+                return Ok((TranslateProvider::GoogleProxy, res));
+            }
+            Err(e) if e == TRANSLATE_CANCELLED_ERR => return Err(e),
+            Err(err) => {
+                eprintln!("[Translate] Google(proxy) batch failed: {}", err);
+                mark_provider_cooldown(
+                    &GOOGLE_PROXY_COOLDOWN_UNTIL,
+                    TRANSLATE_PROVIDER_COOLDOWN_SECS,
+                );
+                last_err = err;
+            }
+        }
+    }
+
+    if force_allow || is_provider_ready(&GOOGLE_DIRECT_COOLDOWN_UNTIL) {
+        match run_cancellable(
+            cancel,
+            translate_batch_google_t(direct_client, texts, target_lang, 3500),
+        )
+        .await
+        {
+            Ok(res) => {
+                mark_provider_ok(&GOOGLE_DIRECT_COOLDOWN_UNTIL);
+                return Ok((TranslateProvider::GoogleDirect, res));
+            }
+            Err(e) if e == TRANSLATE_CANCELLED_ERR => return Err(e),
+            Err(err) => {
+                eprintln!("[Translate] Google(direct) batch failed: {}", err);
+                mark_provider_cooldown(
+                    &GOOGLE_DIRECT_COOLDOWN_UNTIL,
+                    TRANSLATE_PROVIDER_COOLDOWN_SECS,
+                );
+                last_err = err;
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+/// 微软必应 + Google 首轮并发竞速：谁先返回成功立即采用并取消另一路，一方失败则继续等待另一路
+async fn race_bing_and_google(
+    texts: &[String],
+    target_lang: &str,
+    cancel: &TranslationCancelToken,
+    force_allow: bool,
+) -> Result<(TranslateProvider, Vec<String>), String> {
+    let bing_fut = try_bing_family(texts, target_lang, cancel, force_allow);
+    let google_fut = try_google_family(texts, target_lang, cancel, force_allow);
+    tokio::pin!(bing_fut);
+    tokio::pin!(google_fut);
+
+    tokio::select! {
+        biased;
+        _ = cancel.wait_cancelled() => Err(TRANSLATE_CANCELLED_ERR.to_string()),
+        bing_res = &mut bing_fut => {
+            match bing_res {
+                Ok(win) => Ok(win),
+                Err(e) if e == TRANSLATE_CANCELLED_ERR => Err(e),
+                Err(_) => run_cancellable(cancel, google_fut).await,
+            }
+        }
+        google_res = &mut google_fut => {
+            match google_res {
+                Ok(win) => Ok(win),
+                Err(e) if e == TRANSLATE_CANCELLED_ERR => Err(e),
+                Err(_) => run_cancellable(cancel, bing_fut).await,
+            }
+        }
+    }
+}
+
+/// 对单个批次按“会话锁源 → 必应/Google 并发竞速 → 腾讯直连 → 严控冷却逐条兜底”自动容错翻译
+async fn translate_batch_with_fallback(
+    texts: &[String],
+    target_lang: &str,
+    cancel: &TranslationCancelToken,
+) -> Result<Vec<String>, String> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if cancel.is_cancelled() {
+        return Err(TRANSLATE_CANCELLED_ERR.to_string());
+    }
+
+    let proxy_client = translate_proxy_client();
+    let direct_client = translate_direct_client();
+
+    // 1. 已锁定会话首选高速源：零探测直连；若中途网络变化失效则立刻切到另一主力源
+    let preferred = get_preferred_provider();
+    if preferred != TranslateProvider::None {
+        match try_single_provider(preferred, texts, target_lang, cancel).await {
+            Ok(res) => return Ok(res),
+            Err(e) if e == TRANSLATE_CANCELLED_ERR => return Err(e),
+            Err(_) => {
+                // 主选失效后，立即切向另一主力通道族（Bing <-> Google）
+                let backup = if preferred.is_bing() {
+                    try_google_family(texts, target_lang, cancel, false).await
+                } else {
+                    try_bing_family(texts, target_lang, cancel, false).await
+                };
+                match backup {
+                    Ok((winner, res)) => {
+                        set_preferred_provider(winner);
+                        eprintln!("[Translate] Failover locked provider: {:?}", winner);
+                        return Ok(res);
+                    }
+                    Err(e) if e == TRANSLATE_CANCELLED_ERR => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
+    } else {
+        // 2. 尚未锁源（冷启动 / 锁源已满 20 分钟过期）：按通道就绪状态并发竞速
+        let bing_ready = is_provider_ready(&BING_DIRECT_COOLDOWN_UNTIL)
+            || is_provider_ready(&BING_PROXY_COOLDOWN_UNTIL);
+        let google_ready = is_provider_ready(&GOOGLE_PROXY_COOLDOWN_UNTIL)
+            || is_provider_ready(&GOOGLE_DIRECT_COOLDOWN_UNTIL);
+
+        let primary_res = if bing_ready && google_ready {
+            race_bing_and_google(texts, target_lang, cancel, false).await
+        } else if bing_ready {
+            try_bing_family(texts, target_lang, cancel, false).await
+        } else if google_ready {
+            try_google_family(texts, target_lang, cancel, false).await
+        } else if !is_provider_ready(&TENCENT_DIRECT_COOLDOWN_UNTIL) {
+            // 若全部主力与腾讯都在冷却期（如断网恢复后），强制开放一轮并发探测避免假死
+            race_bing_and_google(texts, target_lang, cancel, true).await
+        } else {
+            Err("Primary providers cooling down".to_string())
+        };
+
+        match primary_res {
+            Ok((winner, res)) => {
+                set_preferred_provider(winner);
+                eprintln!("[Translate] Race winner locked: {:?}", winner);
+                return Ok(res);
+            }
+            Err(e) if e == TRANSLATE_CANCELLED_ERR => return Err(e),
+            Err(_) => {}
+        }
+    }
+
+    // 3. 备选国内直连批量源：腾讯交互翻译 Transmart（遵循冷却，不通即跳过）
+    if is_provider_ready(&TENCENT_DIRECT_COOLDOWN_UNTIL) {
+        match run_cancellable(cancel, translate_batch_tencent(direct_client, texts, target_lang)).await {
+            Ok(res) => {
+                mark_provider_ok(&TENCENT_DIRECT_COOLDOWN_UNTIL);
+                return Ok(res);
+            }
+            Err(e) if e == TRANSLATE_CANCELLED_ERR => return Err(e),
+            Err(err) => {
+                eprintln!("[Translate] Tencent(direct) batch failed: {}", err);
+                mark_provider_cooldown(
+                    &TENCENT_DIRECT_COOLDOWN_UNTIL,
+                    TRANSLATE_PROVIDER_COOLDOWN_SECS,
+                );
+            }
+        }
+    }
+
+    // 4. 严控冷却逐条兜底：冷却中的 Google 通道绝不逐行重试，直接由免代理 MyMemory 承接
+    let mut results = Vec::with_capacity(texts.len());
+    let mut succeeded = 0usize;
+
+    for chunk in texts {
+        if cancel.is_cancelled() {
+            return Err(TRANSLATE_CANCELLED_ERR.to_string());
+        }
+
+        let mut item_res: Option<String> = None;
+
+        if item_res.is_none() && is_provider_ready(&GOOGLE_PROXY_COOLDOWN_UNTIL) {
+            match run_cancellable(cancel, translate_single_google_gtx(proxy_client, chunk, target_lang)).await {
+                Ok(v) => {
+                    mark_provider_ok(&GOOGLE_PROXY_COOLDOWN_UNTIL);
+                    item_res = Some(v);
+                }
+                Err(e) if e == TRANSLATE_CANCELLED_ERR => return Err(e),
+                Err(_) => {
+                    mark_provider_cooldown(
+                        &GOOGLE_PROXY_COOLDOWN_UNTIL,
+                        TRANSLATE_PROVIDER_COOLDOWN_SECS,
+                    );
+                }
+            }
+        }
+        if item_res.is_none() && is_provider_ready(&GOOGLE_DIRECT_COOLDOWN_UNTIL) {
+            match run_cancellable(cancel, translate_single_google_gtx(direct_client, chunk, target_lang)).await {
+                Ok(v) => {
+                    mark_provider_ok(&GOOGLE_DIRECT_COOLDOWN_UNTIL);
+                    item_res = Some(v);
+                }
+                Err(e) if e == TRANSLATE_CANCELLED_ERR => return Err(e),
+                Err(_) => {
+                    mark_provider_cooldown(
+                        &GOOGLE_DIRECT_COOLDOWN_UNTIL,
+                        TRANSLATE_PROVIDER_COOLDOWN_SECS,
+                    );
+                }
+            }
+        }
+        if item_res.is_none() && is_provider_ready(&MYMEMORY_DIRECT_COOLDOWN_UNTIL) {
+            match run_cancellable(cancel, translate_single_mymemory(direct_client, chunk, target_lang)).await {
+                Ok(v) => {
+                    mark_provider_ok(&MYMEMORY_DIRECT_COOLDOWN_UNTIL);
+                    item_res = Some(v);
+                }
+                Err(e) if e == TRANSLATE_CANCELLED_ERR => return Err(e),
+                Err(err) => {
+                    if err.contains("network error") || err.contains("HTTP 429") || err.contains("HTTP 5") {
+                        mark_provider_cooldown(&MYMEMORY_DIRECT_COOLDOWN_UNTIL, 60);
+                    }
+                }
+            }
+        }
+        if item_res.is_none() && is_provider_ready(&MYMEMORY_PROXY_COOLDOWN_UNTIL) {
+            match run_cancellable(cancel, translate_single_mymemory(proxy_client, chunk, target_lang)).await {
+                Ok(v) => {
+                    mark_provider_ok(&MYMEMORY_PROXY_COOLDOWN_UNTIL);
+                    item_res = Some(v);
+                }
+                Err(e) if e == TRANSLATE_CANCELLED_ERR => return Err(e),
+                Err(err) => {
+                    if err.contains("network error") || err.contains("HTTP 429") || err.contains("HTTP 5") {
+                        mark_provider_cooldown(&MYMEMORY_PROXY_COOLDOWN_UNTIL, 60);
+                    }
+                }
+            }
+        }
+
+        if let Some(v) = item_res {
+            succeeded += 1;
+            results.push(v);
+        } else {
+            results.push(chunk.clone());
+        }
+    }
+
+    if succeeded > 0 {
+        Ok(results)
+    } else {
+        Err("当前网络环境下翻译服务暂不可用，请检查网络或代理设置后重试".to_string())
+    }
 }
 
 #[tauri::command]
-pub async fn translate_text(text: String, target_lang: String) -> Result<String, String> {
-    use reqwest::Client;
-
-    // 常规客户端（走系统网络/代理，用于 Google 和 MyMemory）
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_millis(2500))
-        .build()
-        .unwrap_or_else(|_| Client::new());
-
-    // 国内直连客户端（核心：强制绕过系统代理 no_proxy，即使 VPN 卡死也能毫秒级秒连腾讯服务器！）
-    let direct_client = Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_millis(2000))
-        .build()
-        .unwrap_or_else(|_| Client::new());
-
-    // 保护 Markdown 骨架：空行、代码块、分隔符完全不送翻，保持原样；
-    // 标题、列表行、文本行单独成项翻译，绝不跨行合并，彻底杜绝换行符被翻译引擎吞噬粘连的排版塌陷！
-    #[derive(Clone)]
-    enum MarkdownItem {
-        Preserved(String),
-        Translate(String),
-    }
-
-    let mut items: Vec<MarkdownItem> = Vec::new();
-    let mut in_code_block = false;
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_code_block = !in_code_block;
-            items.push(MarkdownItem::Preserved(line.to_string()));
-            continue;
-        }
-        if in_code_block || trimmed.is_empty() || trimmed == "---" {
-            items.push(MarkdownItem::Preserved(line.to_string()));
-            continue;
-        }
-
-        // 单行如果长度在 350 字符以内，保持为独立翻译行（绝不和下一行合并，防止吞噬换行）
-        if line.len() <= 350 {
-            items.push(MarkdownItem::Translate(line.to_string()));
-        } else {
-            // 超长单行按句子截断
-            let mut sub_chunk = String::new();
-            for ch in line.chars() {
-                sub_chunk.push(ch);
-                if sub_chunk.len() >= 300 && (ch == '。' || ch == '.' || ch == '；' || ch == ';' || ch == ' ' || ch == '!') {
-                    items.push(MarkdownItem::Translate(sub_chunk.clone()));
-                    sub_chunk.clear();
-                }
-            }
-            if !sub_chunk.is_empty() {
-                items.push(MarkdownItem::Translate(sub_chunk));
-            }
+pub fn cancel_translation(request_id: String) -> bool {
+    if let Ok(map) = active_translations().lock() {
+        if let Some(token) = map.get(&request_id) {
+            token.cancel();
+            return true;
         }
     }
-    
-    let now = chrono::Utc::now().timestamp();
-    let last_fail = GOOGLE_FAIL_TIMESTAMP.load(Ordering::Relaxed);
-    // 动态判断 Google 是否允许尝试
-    let mut allow_google = (now - last_fail).abs() > 600;
+    false
+}
 
-    let mut full_translated_text = String::new();
-    
-    for item in items {
-        match item {
-            MarkdownItem::Preserved(s) => {
-                full_translated_text.push_str(&s);
-                full_translated_text.push('\n');
+#[tauri::command]
+pub async fn translate_text(
+    text: String,
+    target_lang: String,
+    request_id: Option<String>,
+) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Err("翻译内容为空".to_string());
+    }
+
+    let cancel_token = std::sync::Arc::new(TranslationCancelToken::new());
+    let _guard = request_id.and_then(|rid| {
+        let trimmed = rid.trim().to_string();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(mut map) = active_translations().lock() {
+            if let Some(prev) = map.insert(trimmed.clone(), cancel_token.clone()) {
+                prev.cancel();
             }
-            MarkdownItem::Translate(chunk) => {
-                let mut translated_chunk = None;
+        }
+        Some(ActiveTranslationGuard { request_id: trimmed })
+    });
 
-                // 1. 如果 Google 处于可用状态，优先尝试 Google (1.5 秒极速判定)
-                if allow_google {
-                    match translate_chunk_google(&client, &chunk, &target_lang).await {
-                        Ok(res) => {
-                            GOOGLE_FAIL_TIMESTAMP.store(0, Ordering::Relaxed);
-                            translated_chunk = Some(res);
-                        }
-                        Err(err) => {
-                            eprintln!("[Translate] Google API unavailable ({}), switching all remaining chunks to domestic direct Tencent...", err);
-                            // 核心关键：当前任务一旦失败，后续所有 chunk 立即 0 毫秒跳过 Google，绝不重复卡顿！
-                            allow_google = false;
-                            GOOGLE_FAIL_TIMESTAMP.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
-                        }
+    let (raw_lines, units, line_placeholders) = split_markdown_for_translation(&text);
+    if units.is_empty() {
+        return Ok(text);
+    }
+
+    let mut batches = pack_translation_batches(&units);
+    let mut translated_units: Vec<Option<String>> = vec![None; units.len()];
+    let mut succeeded_batches = 0usize;
+    let mut last_error: Option<String> = None;
+
+    // 冷启动且存在多批次时，先由第 1 批执行必应/Google 首轮并发竞速并锁源，避免全部批次同时发起重复探测
+    if batches.len() > 1 && get_preferred_provider() == TranslateProvider::None {
+        let first_indices = batches.remove(0);
+        let first_texts: Vec<String> = first_indices
+            .iter()
+            .map(|&idx| units[idx].text.clone())
+            .collect();
+        match translate_batch_with_fallback(&first_texts, &target_lang, &cancel_token).await {
+            Ok(outputs) => {
+                succeeded_batches += 1;
+                for (idx, out) in first_indices.into_iter().zip(outputs.into_iter()) {
+                    if idx < translated_units.len() {
+                        translated_units[idx] = Some(out);
                     }
                 }
-
-                // 2. 如果 Google 失败或处于熔断期，走国内无代理直连主力源 (腾讯交互翻译 Tencent Transmart)
-                if translated_chunk.is_none() {
-                    match translate_chunk_tencent(&direct_client, &chunk, &target_lang).await {
-                        Ok(res) => {
-                            translated_chunk = Some(res);
-                        }
-                        Err(err) => {
-                            eprintln!("[Translate] Direct Tencent failed ({}), trying MyMemory fallback...", err);
-                        }
-                    }
+            }
+            Err(err) => {
+                if err == TRANSLATE_CANCELLED_ERR {
+                    cancel_token.cancel();
+                    return Err(TRANSLATE_CANCELLED_ERR.to_string());
                 }
-
-                // 3. 若腾讯也偶发失败，无缝走第三备选源 (MyMemory Neural)
-                if translated_chunk.is_none() {
-                    match translate_chunk_mymemory(&client, &chunk, &target_lang).await {
-                        Ok(res) => {
-                            translated_chunk = Some(res);
-                        }
-                        Err(err) => {
-                            eprintln!("[Translate] MyMemory provider failed: {}", err);
-                            translated_chunk = Some(chunk.clone());
-                        }
-                    }
-                }
-
-                if let Some(res) = translated_chunk {
-                    full_translated_text.push_str(&res);
-                    full_translated_text.push('\n');
-                }
+                last_error = Some(err);
             }
         }
     }
 
-    let result = full_translated_text.trim_end().to_string();
-    if result.is_empty() {
+    // 根据锁定源动态决定并发度（Google 4 并发，必应 2 并发以防触发 401 风控）
+    let concurrency = if get_preferred_provider().is_bing() {
+        TRANSLATE_BING_CONCURRENCY
+    } else {
+        TRANSLATE_GOOGLE_CONCURRENCY
+    };
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for batch_indices in batches {
+        let batch_texts: Vec<String> = batch_indices
+            .iter()
+            .map(|&idx| units[idx].text.clone())
+            .collect();
+        let lang = target_lang.clone();
+        let sem = semaphore.clone();
+        let token = cancel_token.clone();
+
+        join_set.spawn(async move {
+            let permit = run_cancellable(&token, async {
+                sem.acquire_owned()
+                    .await
+                    .map_err(|_| "翻译调度器已关闭".to_string())
+            })
+            .await?;
+            let res = translate_batch_with_fallback(&batch_texts, &lang, &token).await;
+            drop(permit);
+            res.map(|translated| (batch_indices, translated))
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok((indices, outputs))) => {
+                succeeded_batches += 1;
+                for (idx, out) in indices.into_iter().zip(outputs.into_iter()) {
+                    if idx < translated_units.len() {
+                        translated_units[idx] = Some(out);
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                if err == TRANSLATE_CANCELLED_ERR {
+                    cancel_token.cancel();
+                    join_set.abort_all();
+                    return Err(TRANSLATE_CANCELLED_ERR.to_string());
+                }
+                last_error = Some(err);
+            }
+            Err(join_err) => {
+                if cancel_token.is_cancelled() {
+                    return Err(TRANSLATE_CANCELLED_ERR.to_string());
+                }
+                last_error = Some(format!("翻译任务执行异常: {}", join_err));
+            }
+        }
+    }
+
+    if cancel_token.is_cancelled() {
+        return Err(TRANSLATE_CANCELLED_ERR.to_string());
+    }
+
+    if succeeded_batches == 0 {
+        return Err(last_error.unwrap_or_else(|| {
+            "当前网络环境下翻译服务暂不可用，请检查网络或代理设置后重试".to_string()
+        }));
+    }
+
+    let result = reassemble_markdown_lines(&raw_lines, &units, &translated_units, &line_placeholders);
+    if result.trim().is_empty() {
         Err("翻译结果为空".to_string())
     } else {
         Ok(result)
@@ -4348,6 +6343,201 @@ mod folder_icon_tests {
         assert_eq!(fp_after_copy, fp_repeat);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_resolve_github_clone_folder_name_numeric_suffix_and_dedup() {
+        let base = std::env::temp_dir().join(format!("skillhub_clone_name_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let write_git_config = |dir: &Path, url: &str| {
+            let git_dir = dir.join(".git");
+            std::fs::create_dir_all(&git_dir).unwrap();
+            std::fs::write(
+                git_dir.join("config"),
+                format!("[remote \"origin\"]\n\turl = {}\n", url),
+            )
+            .unwrap();
+        };
+
+        // 1. 无冲突时直接返回原仓库名
+        let name0 = resolve_github_clone_folder_name(&base, "skills", "https://github.com/alice/skills.git").unwrap();
+        assert_eq!(name0, "skills");
+        write_git_config(&base.join(&name0), "https://github.com/alice/skills.git");
+
+        // 2. 同仓库 URL（含大小写与去掉 .git 差异）必须识别并拦截
+        let dup_err = resolve_github_clone_folder_name(&base, "skills", "https://github.com/Alice/Skills").unwrap_err();
+        assert!(dup_err.contains("skills"));
+
+        // 3. 不同作者的同名仓库应依次自动分配 -1 / -2，而不是拼接作者名
+        let name1 = resolve_github_clone_folder_name(&base, "skills", "https://github.com/bob/skills").unwrap();
+        assert_eq!(name1, "skills-1");
+        write_git_config(&base.join(&name1), "https://github.com/bob/skills");
+
+        let name2 = resolve_github_clone_folder_name(&base, "skills", "https://github.com/carol/skills").unwrap();
+        assert_eq!(name2, "skills-2");
+
+        // 4. 位于 skills-1 的仓库再次请求克隆也应被识别为重复并拦截
+        let dup_bob = resolve_github_clone_folder_name(&base, "skills", "https://github.com/bob/skills.git").unwrap_err();
+        assert!(dup_bob.contains("skills-1"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_markdown_translation_split_pack_and_reassemble() {
+        let long_cn = "这是一个用于验证超长中文段落切分逻辑的测试句子。".repeat(25);
+        let sample = format!(
+            "# Title\n\n| ColA | ColB |\n| --- | :---: |\n| Val1 | Val2 |\n\n```ts\nconst x = 'keep me';\n```\n\n{}\n\n---\nhttps://example.com/docs",
+            long_cn
+        );
+
+        let (raw_lines, units, line_placeholders) = split_markdown_for_translation(&sample);
+        // 代码块内部、表格分隔行、水平线、纯 URL 行不得进入待翻译单元
+        assert!(!units.iter().any(|u| u.text.contains("const x")));
+        assert!(!units.iter().any(|u| u.text.contains("---")));
+        assert!(!units.iter().any(|u| u.text.contains("https://example.com")));
+
+        // 超长单行应按字符数切分为多个归属于同一 line_idx 的子段，且每段不超过上限
+        let long_line_idx = raw_lines.iter().position(|l| l == &long_cn).unwrap();
+        let long_parts: Vec<&TranslateUnit> =
+            units.iter().filter(|u| u.line_idx == long_line_idx).collect();
+        assert!(long_parts.len() >= 2);
+        assert!(long_parts.iter().all(|u| u.text.chars().count() <= TRANSLATE_MAX_UNIT_CHARS));
+
+        // 批次打包应严格遵守每批条数与字符上限
+        let batches = pack_translation_batches(&units);
+        assert!(!batches.is_empty());
+        for batch in &batches {
+            assert!(batch.len() <= TRANSLATE_MAX_BATCH_ITEMS);
+            let total_chars: usize = batch.iter().map(|&i| units[i].text.chars().count()).sum();
+            assert!(total_chars <= TRANSLATE_MAX_BATCH_CHARS || batch.len() == 1);
+        }
+
+        // 模拟等值翻译重组后，文档行数与超长单行不插入多余换行
+        let fake_outputs: Vec<Option<String>> = units.iter().map(|u| Some(u.text.clone())).collect();
+        let rebuilt = reassemble_markdown_lines(&raw_lines, &units, &fake_outputs, &line_placeholders);
+        assert_eq!(rebuilt, sample);
+    }
+
+    #[test]
+    fn test_markdown_inline_mask_and_restore_protects_code_and_html() {
+        // 1. 验证 ppt-master 同款行内 HTML 代码片段在翻译前被完全屏蔽
+        let line_56 = "- **Formulas & Hyperlinks** — Always-native editable Office Math (OMML) from Microsoft 365 LaTeX and `mhchem` chemistry (inline `<tspan data-pptx-inline-formula>` or block `<g data-pptx-replace-with=\"formula\">`); whole-object and inline click hyperlinks (`<a href>` external URIs and `#slide-N` jumps).";
+        let (masked, placeholders) = mask_markdown_inline_tokens(line_56);
+        assert_eq!(placeholders.len(), 5);
+        assert!(!masked.contains('`'));
+        assert!(!masked.contains("<a href>"));
+        assert!(!masked.contains("mhchem"));
+        assert!(!masked.contains("<tspan"));
+        assert!(masked.contains("XSHC0X") && masked.contains("XSHC4X"));
+
+        // 模拟翻译器输出（含紧密衔接无空格、大小写变换及插入空格的极端场景）
+        let fake_zh = "- **公式和超链接** — 支持 Microsoft 365 LaTeX 与xshc0x化学（内联 XSHC 1 X 或块级 XSHC2X）；对象级与内联单击超链接（XSHC3X外部 URI 与 XSHC4X 跳转）。";
+        let restored = restore_markdown_inline_tokens(fake_zh, &placeholders);
+        assert!(restored.contains("`mhchem`"));
+        assert!(restored.contains("`<tspan data-pptx-inline-formula>`"));
+        assert!(restored.contains("`<g data-pptx-replace-with=\"formula\">`"));
+        assert!(restored.contains("`<a href>`"));
+        assert!(restored.contains("`#slide-N`"));
+
+        // 2. 验证纯代码链接原子保护、普通链接目标 URL 保护、行内原生 HTML 与裸 URL 保护
+        let link_and_html = "Read [`workflows/routing.md`](workflows/routing.md), [docs](https://example.com/a_(b))<br/> and https://foo.bar/baz.";
+        let (masked_mix, ph_mix) = mask_markdown_inline_tokens(link_and_html);
+        assert!(!masked_mix.contains("workflows/routing.md"));
+        assert!(!masked_mix.contains("https://example.com"));
+        assert!(!masked_mix.contains("<br/>"));
+        assert!(!masked_mix.contains("https://foo.bar/baz"));
+        assert!(masked_mix.contains("[docs](XSHC1X)"));
+        assert!(masked_mix.ends_with("XSHC3X."));
+        assert_eq!(restore_markdown_inline_tokens(&masked_mix, &ph_mix), link_and_html);
+
+        // 验证多位数占位符（XSHC1X 与 XSHC10X）互不串位、且不二次替换替换串中的字面文本
+        let mut many_ph = vec!["`XSHC10X_LIT`".to_string()];
+        for i in 1..=10 {
+            many_ph.push(format!("`ITEM_{}`", i));
+        }
+        assert_eq!(
+            restore_markdown_inline_tokens("a XSHC0X b XSHC1X c XSHC10X", &many_ph),
+            "a `XSHC10X_LIT` b `ITEM_1` c `ITEM_10`"
+        );
+
+        // 3. 验证仅含代码/链接的行不会发往翻译通道，保持原样输出
+        let code_only_doc = "1. [`workflows/routing.md`](workflows/routing.md)\n2. Normal sentence with `code` inside.";
+        let (raw_lines, units, line_placeholders) = split_markdown_for_translation(code_only_doc);
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].line_idx, 1);
+        let fake_out = vec![Some("2. 带有 XSHC0X 的普通句子。".to_string())];
+        let rebuilt = reassemble_markdown_lines(&raw_lines, &units, &fake_out, &line_placeholders);
+        assert_eq!(
+            rebuilt,
+            "1. [`workflows/routing.md`](workflows/routing.md)\n2. 带有 `code` 的普通句子。"
+        );
+
+        // 4. 验证 split_long_line_chars 在切分临界点不会切断 XSHC12X 占位符
+        let prefix = "字".repeat(16);
+        let edge_line = format!("{}XSHC12X后缀", prefix);
+        let parts = split_long_line_chars(&edge_line, 20);
+        assert_eq!(parts, vec![prefix, "XSHC12X后缀".to_string()]);
+    }
+
+    #[test]
+    fn test_bing_lang_mapping_html_parse_and_subbatching() {
+        // 1. 目标语言映射
+        assert_eq!(map_bing_target_lang("zh-CN"), "zh-Hans");
+        assert_eq!(map_bing_target_lang("zh"), "zh-Hans");
+        assert_eq!(map_bing_target_lang("zh-TW"), "zh-Hant");
+        assert_eq!(map_bing_target_lang("en"), "en");
+        assert_eq!(map_bing_target_lang("ja"), "ja");
+        assert_eq!(map_bing_target_lang(""), "zh-Hans");
+
+        // 2. HTML 参数提取（含前置干扰项 BIG:"..." 与前置引用 params_AbusePreventionHelper）
+        let sample_html = r#"
+            <script>var x = {BIG:"DEADBEEF1234567890ABCDEF", IG:"534D789C558F433FA62C578C2E317FAF"};</script>
+            <div data-iid="other.1001"></div>
+            <div id="rich_tta" data-iid="translator.5023"></div>
+            <script>
+              initLater(params_AbusePreventionHelper);
+              var params_AbusePreventionHelper = [1797404218515,"BYcUKm2MtTVBz6QOl07y_JEbYHvNn2Op",3600000];
+            </script>
+        "#;
+        let (ig, iid, key, token, ttl) = parse_bing_translator_html(sample_html).unwrap();
+        assert_eq!(ig, "534D789C558F433FA62C578C2E317FAF");
+        assert_eq!(iid, "translator.5023");
+        assert_eq!(key, "1797404218515");
+        assert_eq!(token, "BYcUKm2MtTVBz6QOl07y_JEbYHvNn2Op");
+        assert_eq!(ttl, 3_600_000);
+
+        // 缺失关键字段时应报错
+        assert!(parse_bing_translator_html("<html>no token here</html>").is_err());
+
+        // 3. 必应子批切分上限校验（含换行符计数）
+        let items = vec![
+            "a".repeat(400),
+            "b".repeat(400),
+            "c".repeat(400),
+            "d".repeat(200),
+        ];
+        let subs = pack_bing_subbatches(&items, 900);
+        assert_eq!(subs, vec![vec![0, 1], vec![2, 3]]);
+
+        // 4. 冷却截止时间与会话锁源过期判定
+        assert!(is_cooldown_elapsed(1000, 0));
+        assert!(!is_cooldown_elapsed(1000, 1120));
+        assert!(is_cooldown_elapsed(1120, 1120));
+
+        assert_eq!(
+            resolve_preferred_provider_at(1000, TranslateProvider::BingDirect as u8, 2200),
+            TranslateProvider::BingDirect
+        );
+        assert_eq!(
+            resolve_preferred_provider_at(2200, TranslateProvider::BingDirect as u8, 2200),
+            TranslateProvider::None
+        );
+        assert_eq!(
+            resolve_preferred_provider_at(1000, TranslateProvider::GoogleProxy as u8, 2200),
+            TranslateProvider::GoogleProxy
+        );
     }
 }
 

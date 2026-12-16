@@ -9,6 +9,11 @@ import { showToast } from '../ui/Toast';
 import { franc } from "franc-min";
 import { formatTokens } from "../../utils";
 import { getSkillFolderPath } from "../../utils/skillPath";
+import {
+  getMarkdownLinkTitle,
+  handleMarkdownLinkClick,
+  MarkdownLinkContext,
+} from "../../utils/markdownLink";
 
 import { Skill } from "../../types";
 
@@ -521,23 +526,89 @@ export function SkillDetailsDrawer({ skill, isOpen, onClose, onGeneratePrompt }:
                       )}
                     </div>
                   </div>
-                  {translationText && isTranslationVisible && (
-                    <div className="mt-1 pt-2 border-t border-[var(--color-primary)]/10">
-                      <div className="prose max-w-none prose-headings:text-left prose-a:text-[#024ad8]">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw]}>
-                          {translationText}
-                        </ReactMarkdown>
+                  {translationText && isTranslationVisible && (() => {
+                    const linkCtx: MarkdownLinkContext = {
+                      baseFilePath: files.find(f => f.name === activeFile)?.absolute_path,
+                      localRootPath: skill && skill.source_type !== 'online' ? getSkillFolderPath(skill) : undefined,
+                      remoteBaseUrl: skill?.source_type === 'online' ? (skill.online_url || undefined) : undefined,
+                      onOpenLocalFile: (targetPath) => {
+                        const matched = files.find(f => f.absolute_path === targetPath);
+                        if (matched) {
+                          handleTabChange(matched.name);
+                          return true;
+                        }
+                        return false;
+                      },
+                    };
+                    return (
+                      <div className="mt-1 pt-2 border-t border-[var(--color-primary)]/10">
+                        <div className="prose max-w-none prose-headings:text-left prose-a:text-[#024ad8]">
+                          <ReactMarkdown
+                            remarkPlugins={[remarkGfm]}
+                            rehypePlugins={[rehypeRaw]}
+                            components={{
+                              a: ({ href, children, ...props }) => (
+                                <a
+                                  {...props}
+                                  href={href}
+                                  title={getMarkdownLinkTitle(href, linkCtx)}
+                                  onClick={(e) => {
+                                    void handleMarkdownLinkClick(e, href, linkCtx);
+                                  }}
+                                >
+                                  {children}
+                                </a>
+                              ),
+                            }}
+                          >
+                            {translationText}
+                          </ReactMarkdown>
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
                 </div>
               )}
               
-              <div className="prose max-w-none prose-headings:text-left prose-a:text-[#024ad8] pb-10">
-                <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw]}>
-                  {content ? content.replace(/^\s*---\r?\n[\s\S]*?\r?\n---\r?\n?/, '') : ""}
-                </ReactMarkdown>
-              </div>
+              {(() => {
+                const linkCtx: MarkdownLinkContext = {
+                  baseFilePath: files.find(f => f.name === activeFile)?.absolute_path,
+                  localRootPath: skill && skill.source_type !== 'online' ? getSkillFolderPath(skill) : undefined,
+                  remoteBaseUrl: skill?.source_type === 'online' ? (skill.online_url || undefined) : undefined,
+                  onOpenLocalFile: (targetPath) => {
+                    const matched = files.find(f => f.absolute_path === targetPath);
+                    if (matched) {
+                      handleTabChange(matched.name);
+                      return true;
+                    }
+                    return false;
+                  },
+                };
+                return (
+                  <div className="prose max-w-none prose-headings:text-left prose-a:text-[#024ad8] pb-10">
+                    <ReactMarkdown
+                      remarkPlugins={[remarkGfm]}
+                      rehypePlugins={[rehypeRaw]}
+                      components={{
+                        a: ({ href, children, ...props }) => (
+                          <a
+                            {...props}
+                            href={href}
+                            title={getMarkdownLinkTitle(href, linkCtx)}
+                            onClick={(e) => {
+                              void handleMarkdownLinkClick(e, href, linkCtx);
+                            }}
+                          >
+                            {children}
+                          </a>
+                        ),
+                      }}
+                    >
+                      {content ? content.replace(/^\s*---\r?\n[\s\S]*?\r?\n---\r?\n?/, '') : ""}
+                    </ReactMarkdown>
+                  </div>
+                );
+              })()}
             </>
           )}
         </div>

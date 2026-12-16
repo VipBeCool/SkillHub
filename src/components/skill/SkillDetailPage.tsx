@@ -1,12 +1,19 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { FileCode, Globe, Edit2, Save, Loader2, Sparkles, Languages, Star } from "lucide-react";
+import { FileCode, Globe, Edit2, Save, Loader2, Sparkles, Star } from "lucide-react";
 import { Tooltip } from '../ui/Tooltip';
+import { TranslationToolbar, useDocumentTranslation } from '../ui/TranslationToolbar';
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { showToast } from '../ui/Toast';
 import { Skill } from "../../types";
+import { getSkillFolderPath } from "../../utils/skillPath";
+import {
+  getMarkdownLinkTitle,
+  handleMarkdownLinkClick,
+  MarkdownLinkContext,
+} from "../../utils/markdownLink";
 
 interface SkillFile {
   name: string;
@@ -55,20 +62,27 @@ export function SkillDetailPage({ skillId, onGeneratePrompt, onFavoriteChange }:
     }
   }, [editContent, isEditing, adjustTextareaHeight]);
 
-  // 翻译状态
-  const [translations, setTranslations] = useState<Record<string, string>>({});
-  const [isTranslating, setIsTranslating] = useState(false);
-  const [targetLang, setTargetLang] = useState("original");
+  // 去除 YAML Frontmatter 后的纯净 Markdown 正文，供展示与翻译共用
+  const cleanContent = useMemo(
+    () => (content ? content.replace(/^\s*---\r?\n[\s\S]*?\r?\n---\r?\n?/, "") : ""),
+    [content]
+  );
 
-  // 切换技能或查看文件变更时，重置翻译状态为原文
-  useEffect(() => {
-    setTargetLang("original");
-    setTranslations({});
-  }, [skillId, activeFile]);
-
-  const displayedContent = targetLang === "original" 
-    ? (content ? content.replace(/^\s*---\r?\n[\s\S]*?\r?\n---\r?\n?/, '') : "") 
-    : (translations[targetLang] || (content ? content.replace(/^\s*---\r?\n[\s\S]*?\r?\n---\r?\n?/, '') : ""));
+  // 统一文档翻译状态（支持手动触发、停止与一键恢复原文，切换技能/文件自动重置）
+  const {
+    selectedLang,
+    activeLang,
+    cachedLangs,
+    isTranslating,
+    displayedText: displayedContent,
+    handleSelectLang,
+    handleTranslate,
+    handleStop: handleStopTranslate,
+    handleRestoreOriginal,
+  } = useDocumentTranslation({
+    sourceText: cleanContent,
+    resetKey: `${skillId}::${activeFile}`,
+  });
 
   // TOC 状态
   const [headings, setHeadings] = useState<{ id: string, text: string, level: number }[]>([]);
@@ -169,63 +183,6 @@ export function SkillDetailPage({ skillId, onGeneratePrompt, onFavoriteChange }:
     };
     fetchSkill();
   }, [skillId]);
-
-
-
-  // 智能推导推荐目标语言（严谨计算字符占比，彻底杜绝混排文本误判）
-  const suggestedTarget = useMemo(() => {
-    const cleanText = content ? content.replace(/^\s*---\r?\n[\s\S]*?\r?\n---\r?\n?/, '') : '';
-    const chineseChars = cleanText.match(/[\u4e00-\u9fa5]/g) || [];
-    const englishWords = cleanText.match(/[a-zA-Z]+/g) || [];
-    
-    // 中文字符数与英文单词数的相对权重
-    const totalTokens = chineseChars.length + englishWords.length;
-    
-    // 只有当汉字数量在有效词元中占比达到 45% 以上，且总汉字数不少于 20 个时，才确认为中文文章
-    const isChineseContent = totalTokens > 0 && (chineseChars.length / totalTokens) >= 0.45 && chineseChars.length >= 20;
-
-    if (isChineseContent) {
-      return { lang: 'en', label: 'English', flag: '🇺🇸', name: '英文' };
-    } else {
-      return { lang: 'zh-CN', label: '中文', flag: '🇨🇳', name: '中文' };
-    }
-  }, [content]);
-
-  const handleTranslate = async (langToTranslate?: string) => {
-    const lang = langToTranslate || targetLang;
-    if (!content || lang === "original") return;
-    if (translations[lang]) return; // 已有翻译缓存直接使用
-    setIsTranslating(true);
-    try {
-      const cleanText = content.replace(/^\s*---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
-      const res = await invoke<string>("translate_text", {
-        text: cleanText,
-        targetLang: lang
-      });
-      setTranslations(prev => ({ ...prev, [lang]: res }));
-    } catch (e) {
-      showToast("翻译失败", "error");
-      console.error(e);
-    } finally {
-      setIsTranslating(false);
-    }
-  };
-
-  // 一键快捷翻译 / 切换原文
-  const handleQuickTranslateToggle = async () => {
-    if (isTranslating) return;
-    if (targetLang !== "original") {
-      // 当前在查看译文，一键切回原文
-      setTargetLang("original");
-    } else {
-      // 当前在查看原文，一键翻译并切换为推荐目标语言
-      const target = suggestedTarget.lang;
-      setTargetLang(target);
-      if (!translations[target]) {
-        await handleTranslate(target);
-      }
-    }
-  };
 
   useEffect(() => {
     if (skill) {
@@ -344,60 +301,18 @@ export function SkillDetailPage({ skillId, onGeneratePrompt, onFavoriteChange }:
         <div className="flex items-center shrink-0 gap-1">
           {!isEditing ? (
             <>
-              {/* 翻译工具小胶囊：智能语言识别与一键快捷翻译 */}
-              {content && (
-                <div className="flex items-center bg-black/5 hover:bg-black/[0.08] rounded-lg p-0.5 transition-colors mr-1.5">
-                  <Tooltip content={targetLang === 'original' ? `源内容: ${suggestedTarget.lang === 'en' ? '中文' : '外文'}` : `当前显示: ${targetLang === 'zh-CN' ? '中文译文' : targetLang}`}>
-                    <select
-                      value={targetLang}
-                      onChange={(e) => {
-                        const newLang = e.target.value;
-                        setTargetLang(newLang);
-                        if (newLang !== "original") {
-                          handleTranslate(newLang);
-                        }
-                      }}
-                      className="h-6 pl-1.5 pr-0.5 text-[11.5px] bg-transparent border-none focus:outline-none text-[var(--foreground)] font-medium cursor-pointer"
-                    >
-                      <option value="original">🌐 原文</option>
-                      <option value="zh-CN">🇨🇳 中文</option>
-                      <option value="en">🇺🇸 English</option>
-                      <option value="ja">🇯🇵 日本語</option>
-                      <option value="ko">🇰🇷 한국어</option>
-                      <option value="fr">🇫🇷 Français</option>
-                      <option value="es">🇪🇸 Español</option>
-                      <option value="de">🇩🇪 Deutsch</option>
-                      <option value="ru">🇷🇺 Русский</option>
-                    </select>
-                  </Tooltip>
-                  
-                  <div className="w-[1px] h-3 bg-black/10 mx-0.5" />
-                  
-                  <Tooltip content={
-                    isTranslating 
-                      ? "正在极速翻译中..." 
-                      : targetLang !== "original"
-                      ? "点击切回原文" 
-                      : `一键翻译为${suggestedTarget.name} (${suggestedTarget.flag})`
-                  }>
-                    <button
-                      onClick={handleQuickTranslateToggle}
-                      disabled={isTranslating}
-                      className={`h-6 px-2 rounded-md flex items-center gap-1 text-[11px] transition-all ${
-                        targetLang !== "original"
-                          ? 'bg-[var(--color-primary)] text-white shadow-xs font-semibold hover:bg-[var(--color-primary)]/90'
-                          : 'bg-white text-[var(--color-primary)] shadow-xs font-medium hover:bg-white/90 hover:scale-105'
-                      }`}
-                    >
-                      {isTranslating ? (
-                        <Loader2 size={12} className="animate-spin text-current" />
-                      ) : (
-                        <Languages size={13} className="text-current" />
-                      )}
-                      <span>{targetLang !== "original" ? "原文" : "翻译"}</span>
-                    </button>
-                  </Tooltip>
-                </div>
+              {/* 统一翻译工具栏：手动选语种 + 触发翻译 / 停止 / 一键查看原文 */}
+              {cleanContent && (
+                <TranslationToolbar
+                  selectedLang={selectedLang}
+                  activeLang={activeLang}
+                  cachedLangs={cachedLangs}
+                  isTranslating={isTranslating}
+                  onSelectLang={handleSelectLang}
+                  onTranslate={handleTranslate}
+                  onStop={handleStopTranslate}
+                  onRestoreOriginal={handleRestoreOriginal}
+                />
               )}
 
               <Tooltip content="智能引用提示词">
@@ -412,7 +327,7 @@ export function SkillDetailPage({ skillId, onGeneratePrompt, onFavoriteChange }:
               <Tooltip content="编辑文档">
                 <button 
                   onClick={() => {
-                    setTargetLang("original");
+                    handleRestoreOriginal();
                     setEditContent(content);
                     setIsEditing(true);
                   }} 
@@ -452,6 +367,7 @@ export function SkillDetailPage({ skillId, onGeneratePrompt, onFavoriteChange }:
         {headings.length > 0 && !isEditing && (
           <div className="absolute right-3 top-36 bottom-8 z-20 pointer-events-none flex flex-col justify-start items-end">
             <div 
+              data-toc-nav="true"
               className="pointer-events-auto flex flex-col items-end max-h-full min-h-0"
               onMouseEnter={() => setIsTocHovered(true)}
               onMouseLeave={() => setIsTocHovered(false)}
@@ -562,14 +478,48 @@ export function SkillDetailPage({ skillId, onGeneratePrompt, onFavoriteChange }:
           </div>
         ) : (
           <div className="w-full">
-            <div className="prose max-w-none prose-headings:text-left prose-a:text-[#024ad8] prose-p:leading-relaxed pb-12">
-              <ReactMarkdown 
-                remarkPlugins={[remarkGfm]} 
-                rehypePlugins={[rehypeRaw]}
-              >
-                {displayedContent}
-              </ReactMarkdown>
-            </div>
+            {(() => {
+              const linkCtx: MarkdownLinkContext = {
+                baseFilePath: files.find(f => f.name === activeFile)?.absolute_path,
+                localRootPath: skill.source_type === 'online' ? undefined : getSkillFolderPath(skill),
+                remoteBaseUrl: skill.source_type === 'online' ? (skill.online_url || undefined) : undefined,
+                onOpenLocalFile: (targetPath) => {
+                  const matched = files.find(f => f.absolute_path === targetPath);
+                  if (matched) {
+                    handleTabChange(matched.name);
+                    return true;
+                  }
+                  return false;
+                },
+              };
+              return (
+                <div
+                  key={activeLang || 'original'}
+                  className="prose max-w-none prose-headings:text-left prose-a:text-[#024ad8] prose-p:leading-relaxed pb-12"
+                >
+                  <ReactMarkdown
+                    remarkPlugins={[remarkGfm]}
+                    rehypePlugins={[rehypeRaw]}
+                    components={{
+                      a: ({ href, children, ...props }) => (
+                        <a
+                          {...props}
+                          href={href}
+                          title={getMarkdownLinkTitle(href, linkCtx)}
+                          onClick={(e) => {
+                            void handleMarkdownLinkClick(e, href, linkCtx);
+                          }}
+                        >
+                          {children}
+                        </a>
+                      ),
+                    }}
+                  >
+                    {displayedContent}
+                  </ReactMarkdown>
+                </div>
+              );
+            })()}
           </div>
         )}
       </div>

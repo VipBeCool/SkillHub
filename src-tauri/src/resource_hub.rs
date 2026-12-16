@@ -1471,7 +1471,7 @@ async fn resolve_remote_skill_internal(
 }
 
 /// 安全清理文件夹名称
-fn sanitize_folder_name(raw: &str) -> String {
+pub(crate) fn sanitize_folder_name(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
@@ -3061,7 +3061,7 @@ pub async fn install_remote_subskill_to_workspace(
         }
     };
 
-    // 3. 计算最终落盘文件夹名，自动避开不同仓库同名技能碰撞（同时识别既有 .git 仓库避免重复生成后缀目录）
+    // 3. 计算最终落盘文件夹名，同上游精确判重，跨来源撞名时自动追加数字后缀 (-1 / -2 ...)
     let install_as_git_repo = resolved.subpath.is_empty();
     let base_slug = sanitize_folder_name(
         folder_name_override
@@ -3078,44 +3078,17 @@ pub async fn install_remote_subskill_to_workspace(
             }),
     );
 
-    let mut folder_name = base_slug.clone();
-    let mut final_dir = target_root_path.join(&folder_name);
     let allow_overwrite = overwrite.unwrap_or(false);
-
-    if final_dir.exists() {
-        if let Some(existing_meta) = read_source_meta(&final_dir) {
-            let same_upstream = existing_meta.owner.eq_ignore_ascii_case(&owner)
-                && existing_meta.repo.eq_ignore_ascii_case(&repo)
-                && existing_meta.subpath.eq_ignore_ascii_case(&resolved.subpath);
-            if same_upstream && !allow_overwrite {
-                return Err(format!("该技能「{}」已安装在当前技能库中", folder_name));
-            }
-            if !same_upstream {
-                folder_name = format!("{}-{}", base_slug, sanitize_folder_name(&owner));
-                final_dir = target_root_path.join(&folder_name);
-                if final_dir.exists() && !allow_overwrite {
-                    return Err(format!("目标目录「{}」已存在，请先清理后再试", folder_name));
-                }
-            }
-        } else {
-            let same_git_repo = install_as_git_repo
-                && crate::git_engine::read_remote_url_from_git_config(&final_dir)
-                    .and_then(|u| parse_repo_input(&u).ok())
-                    .is_some_and(|(h, o, r, _)| {
-                        h == norm_host && o.eq_ignore_ascii_case(&owner) && r.eq_ignore_ascii_case(&repo)
-                    });
-            if same_git_repo && !allow_overwrite {
-                return Err(format!("该技能「{}」已安装在当前技能库中", folder_name));
-            }
-            if !same_git_repo && !allow_overwrite {
-                folder_name = format!("{}-{}", base_slug, sanitize_folder_name(&owner));
-                final_dir = target_root_path.join(&folder_name);
-                if final_dir.exists() {
-                    return Err(format!("当前技能库中已存在同名目录「{}」", folder_name));
-                }
-            }
-        }
-    }
+    let (folder_name, final_dir) = resolve_install_folder_target(
+        &target_root_path,
+        &base_slug,
+        &norm_host,
+        &owner,
+        &repo,
+        &resolved.subpath,
+        install_as_git_repo,
+        allow_overwrite,
+    )?;
 
     // 4. 下载到临时暂存目录并原子落盘：
     //    - 根目录独立技能（如 ppt-master）：直接走统一 Git 浅克隆引擎（保留 .git/objects，后续更新与外部导入完全一致走增量 git pull）
@@ -3317,6 +3290,75 @@ pub fn get_installed_skill_sources(
     Ok(results)
 }
 
+/// 判断目标目录是否已属于同一个上游技能或 Git 仓库来源
+fn is_same_upstream_dir(
+    dir: &Path,
+    norm_host: &str,
+    owner: &str,
+    repo: &str,
+    resolved_subpath: &str,
+    install_as_git_repo: bool,
+) -> bool {
+    if let Some(existing_meta) = read_source_meta(dir) {
+        let host_match = existing_meta.host.trim().is_empty()
+            || existing_meta.host.eq_ignore_ascii_case(norm_host);
+        return host_match
+            && existing_meta.owner.eq_ignore_ascii_case(owner)
+            && existing_meta.repo.eq_ignore_ascii_case(repo)
+            && existing_meta.subpath.eq_ignore_ascii_case(resolved_subpath);
+    }
+
+    install_as_git_repo
+        && crate::git_engine::read_remote_url_from_git_config(dir)
+            .and_then(|u| parse_repo_input(&u).ok())
+            .is_some_and(|(h, o, r, _)| {
+                h.eq_ignore_ascii_case(norm_host)
+                    && o.eq_ignore_ascii_case(owner)
+                    && r.eq_ignore_ascii_case(repo)
+            })
+}
+
+/// 为远程技能解析最终落盘目录：同上游拦截（或允许覆盖），跨来源撞名时递增 `-1`、`-2`...
+fn resolve_install_folder_target(
+    target_root_path: &Path,
+    base_slug: &str,
+    norm_host: &str,
+    owner: &str,
+    repo: &str,
+    resolved_subpath: &str,
+    install_as_git_repo: bool,
+    allow_overwrite: bool,
+) -> Result<(String, PathBuf), String> {
+    for counter in 0u32..1000 {
+        let candidate_name = if counter == 0 {
+            base_slug.to_string()
+        } else {
+            format!("{}-{}", base_slug, counter)
+        };
+        let candidate_dir = target_root_path.join(&candidate_name);
+
+        if !candidate_dir.exists() {
+            return Ok((candidate_name, candidate_dir));
+        }
+
+        if is_same_upstream_dir(
+            &candidate_dir,
+            norm_host,
+            owner,
+            repo,
+            resolved_subpath,
+            install_as_git_repo,
+        ) {
+            if allow_overwrite {
+                return Ok((candidate_name, candidate_dir));
+            }
+            return Err(format!("该技能「{}」已安装在当前技能库中", candidate_name));
+        }
+    }
+
+    Err(format!("技能目录「{}」重名次数过多，请清理后重试", base_slug))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3434,5 +3476,81 @@ mod tests {
 
         let invalid_missing_items = r#"{"leaderboards":[{"id":"b1","title":"空条目"}]}"#;
         assert!(validate_curated_leaderboards_json(invalid_missing_items).is_err());
+    }
+
+    #[test]
+    fn test_resolve_install_folder_target_numeric_suffix_and_dedup() {
+        let base = std::env::temp_dir().join(format!(
+            "skillhub_folder_target_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let make_meta = |dir: &Path, owner: &str, repo: &str, subpath: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let meta = SkillHubSourceMeta {
+                schema_version: 1,
+                provider: "github".to_string(),
+                host: "github.com".to_string(),
+                owner: owner.to_string(),
+                repo: repo.to_string(),
+                repo_url: format!("https://github.com/{}/{}", owner, repo),
+                branch: "main".to_string(),
+                subpath: subpath.to_string(),
+                skill_name: "demo".to_string(),
+                tree_sha: None,
+                commit_sha: None,
+                installed_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: None,
+            };
+            std::fs::write(
+                dir.join(SOURCE_META_FILENAME),
+                serde_json::to_string(&meta).unwrap(),
+            )
+            .unwrap();
+        };
+
+        // 1. 首次安装无后缀
+        let (name0, dir0) = resolve_install_folder_target(
+            &base, "demo", "github.com", "alice", "skills", "demo", false, false,
+        )
+        .unwrap();
+        assert_eq!(name0, "demo");
+        make_meta(&dir0, "alice", "skills", "demo");
+
+        // 2. 同上游重复安装应拦截；allow_overwrite=true 时允许原地覆盖
+        let dup_err = resolve_install_folder_target(
+            &base, "demo", "github.com", "alice", "skills", "demo", false, false,
+        )
+        .unwrap_err();
+        assert!(dup_err.contains("demo"));
+        let (ov_name, _) = resolve_install_folder_target(
+            &base, "demo", "github.com", "alice", "skills", "demo", false, true,
+        )
+        .unwrap();
+        assert_eq!(ov_name, "demo");
+
+        // 3. 不同上游多次同名应依次分配 demo-1、demo-2，而不是拼接作者名
+        let (name1, dir1) = resolve_install_folder_target(
+            &base, "demo", "github.com", "bob", "skills", "demo", false, false,
+        )
+        .unwrap();
+        assert_eq!(name1, "demo-1");
+        make_meta(&dir1, "bob", "skills", "demo");
+
+        let (name2, _) = resolve_install_folder_target(
+            &base, "demo", "github.com", "carol", "skills", "demo", false, false,
+        )
+        .unwrap();
+        assert_eq!(name2, "demo-2");
+
+        // 4. 位于 demo-1 的上游再次安装应被识别拦截，不会继续生成 demo-2 / demo-3
+        let dup_bob = resolve_install_folder_target(
+            &base, "demo", "github.com", "bob", "skills", "demo", false, false,
+        )
+        .unwrap_err();
+        assert!(dup_bob.contains("demo-1"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

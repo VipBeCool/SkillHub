@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import ReactMarkdown from 'react-markdown';
@@ -9,12 +9,10 @@ import {
   Download,
   Check,
   Loader2,
-  ExternalLink,
   Copy,
   FileText,
   FolderOpen,
   Package,
-  Languages,
   AlertCircle,
   RefreshCw,
 } from 'lucide-react';
@@ -23,6 +21,16 @@ import { formatByteSize, formatCompactCount } from '../../data/curated-leaderboa
 import { getGitHubToken } from '../../utils/githubToken';
 import { InstalledActionButton } from './InstalledActionButton';
 import { showToast } from '../ui/Toast';
+import { GithubIcon } from '../search/SearchModal';
+import {
+  TranslationToolbar,
+  useDocumentTranslation,
+} from '../ui/TranslationToolbar';
+import {
+  getMarkdownLinkTitle,
+  handleMarkdownLinkClick,
+  MarkdownLinkContext,
+} from '../../utils/markdownLink';
 
 interface RemoteSkillDetailViewProps {
   target: RemoteSkillTarget;
@@ -55,13 +63,9 @@ export function RemoteSkillDetailView({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  const [translatedDesc, setTranslatedDesc] = useState<string | null>(null);
-  const [translating, setTranslating] = useState(false);
-
   const loadPreview = async () => {
     setLoading(true);
     setError(null);
-    setTranslatedDesc(null);
     try {
       const data = await invoke<RemoteSkillPreview>('fetch_remote_skill_preview', {
         host: target.host || 'github.com',
@@ -85,29 +89,39 @@ export function RemoteSkillDetailView({
   }, [target.owner, target.repo, target.skillName, target.subpath, target.branch]);
 
   const effectiveDesc = target.description || preview?.description || '';
-  const hasChinese = /[\u4e00-\u9fa5]/.test(effectiveDesc);
+  // 去除 YAML Frontmatter，仅展示与翻译纯净 Markdown 正文（与本地技能详情页保持一致）
+  const cleanMarkdown = useMemo(
+    () =>
+      preview?.content
+        ? preview.content.replace(/^\s*---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+        : '',
+    [preview?.content]
+  );
 
-  const handleTranslateDesc = async () => {
-    if (!effectiveDesc || translating) return;
-    setTranslating(true);
-    try {
-      const zh = await invoke<string>('translate_text', {
-        text: effectiveDesc,
-        targetLang: 'zh-CN',
-      });
-      setTranslatedDesc(zh);
-    } catch (err) {
-      showToast(`翻译失败: ${err}`, 'error');
-    } finally {
-      setTranslating(false);
-    }
-  };
+  const resetKey = `${target.owner}/${target.repo}/${target.skillName}/${target.subpath || ''}/${target.branch || ''}`;
+  const {
+    selectedLang,
+    activeLang,
+    cachedLangs,
+    isTranslating,
+    displayedText: displayedMarkdown,
+    displayedSecondaryText: displayedDesc,
+    handleSelectLang,
+    handleTranslate,
+    handleStop: handleStopTranslate,
+    handleRestoreOriginal,
+  } = useDocumentTranslation({
+    sourceText: cleanMarkdown,
+    secondaryText: effectiveDesc,
+    resetKey,
+  });
 
   const handleCopyMarkdown = () => {
-    if (!preview?.content) return;
-    navigator.clipboard.writeText(preview.content);
+    const contentToCopy = activeLang ? displayedMarkdown : preview?.content;
+    if (!contentToCopy) return;
+    navigator.clipboard.writeText(contentToCopy);
     setCopied(true);
-    showToast('已复制 SKILL.md 原文', 'success');
+    showToast(activeLang ? '已复制当前译文' : '已复制 SKILL.md 原文', 'success');
     setTimeout(() => setCopied(false), 1800);
   };
 
@@ -148,12 +162,24 @@ export function RemoteSkillDetailView({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {!loading && (cleanMarkdown.trim() || effectiveDesc.trim()) && (
+            <TranslationToolbar
+              selectedLang={selectedLang}
+              activeLang={activeLang}
+              cachedLangs={cachedLangs}
+              isTranslating={isTranslating}
+              onSelectLang={handleSelectLang}
+              onTranslate={handleTranslate}
+              onStop={handleStopTranslate}
+              onRestoreOriginal={handleRestoreOriginal}
+            />
+          )}
           <button
             type="button"
             onClick={() => openUrl(githubUrl).catch(console.error)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[12px] font-medium text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[12px] font-medium text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer"
           >
-            <ExternalLink className="w-3.5 h-3.5" />
+            <GithubIcon className="w-3.5 h-3.5" />
             <span>在 GitHub 查看</span>
           </button>
         </div>
@@ -208,22 +234,7 @@ export function RemoteSkillDetailView({
 
                   {effectiveDesc && (
                     <div className="mt-2.5 text-[13px] text-[var(--foreground)]/85 leading-relaxed">
-                      <p>{translatedDesc || effectiveDesc}</p>
-                      {!hasChinese && !translatedDesc && (
-                        <button
-                          type="button"
-                          disabled={translating}
-                          onClick={handleTranslateDesc}
-                          className="mt-1.5 inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--color-primary)] hover:underline cursor-pointer disabled:opacity-50"
-                        >
-                          {translating ? (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <Languages className="w-3 h-3" />
-                          )}
-                          <span>{translating ? '正在翻译简介...' : '翻译为中文'}</span>
-                        </button>
-                      )}
+                      <p>{displayedDesc || effectiveDesc}</p>
                     </div>
                   )}
                 </div>
@@ -302,7 +313,7 @@ export function RemoteSkillDetailView({
                   onClick={() => openUrl(githubUrl).catch(console.error)}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[12px] font-medium bg-black/[0.05] text-[var(--foreground)] hover:bg-black/[0.09] cursor-pointer"
                 >
-                  <ExternalLink className="w-3.5 h-3.5" />
+                  <GithubIcon className="w-3.5 h-3.5" />
                   <span>打开 GitHub 查看</span>
                 </button>
               </div>
@@ -322,15 +333,43 @@ export function RemoteSkillDetailView({
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] font-medium text-[var(--color-muted)] hover:text-[var(--foreground)] hover:bg-black/5 transition-colors cursor-pointer"
                   >
                     {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copied ? '已复制' : '复制原文'}</span>
+                    <span>{copied ? '已复制' : activeLang ? '复制译文' : '复制原文'}</span>
                   </button>
                 </div>
 
-                <div className="p-6 prose prose-sm max-w-none prose-headings:text-[var(--foreground)] prose-p:text-[var(--foreground)]/85 prose-a:text-[var(--color-primary)] prose-pre:bg-[#1E1E24] prose-pre:text-gray-100 prose-code:before:content-none prose-code:after:content-none select-text">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw]}>
-                    {preview.content}
-                  </ReactMarkdown>
-                </div>
+                {(() => {
+                  const cleanMdPath = preview.skillMdPath.replace(/^\/+/, '');
+                  const linkCtx: MarkdownLinkContext = {
+                    remoteBaseUrl: `https://${preview.host || 'github.com'}/${preview.owner}/${preview.repo}/blob/${encodeURIComponent(preview.branch || 'main')}/${cleanMdPath}`,
+                  };
+                  return (
+                    <div
+                      key={activeLang || 'original'}
+                      className="p-6 prose prose-sm max-w-none prose-headings:text-[var(--foreground)] prose-p:text-[var(--foreground)]/85 prose-a:text-[var(--color-primary)] prose-pre:bg-[#1E1E24] prose-pre:text-gray-100 prose-code:before:content-none prose-code:after:content-none select-text"
+                    >
+                      <ReactMarkdown
+                        remarkPlugins={[remarkGfm]}
+                        rehypePlugins={[rehypeRaw]}
+                        components={{
+                          a: ({ href, children, ...props }) => (
+                            <a
+                              {...props}
+                              href={href}
+                              title={getMarkdownLinkTitle(href, linkCtx)}
+                              onClick={(e) => {
+                                void handleMarkdownLinkClick(e, href, linkCtx);
+                              }}
+                            >
+                              {children}
+                            </a>
+                          ),
+                        }}
+                      >
+                        {displayedMarkdown}
+                      </ReactMarkdown>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* 右侧：配套文件清单与安装说明 */}

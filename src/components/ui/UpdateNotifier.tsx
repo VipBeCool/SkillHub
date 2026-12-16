@@ -45,7 +45,10 @@ export function UpdateNotifier() {
     // 延迟 3 秒再检查，避免影响启动体验
     const timer = setTimeout(async () => {
       try {
-        const result = await check();
+        const result = await check({
+          timeout: 5000,
+          headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+        });
         if (result?.available) {
           setUpdate(result);
         }
@@ -110,25 +113,22 @@ export function UpdateNotifier() {
                 <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-blue-500 ring-2 ring-white dark:ring-[#1E1E1E]" />
               </div>
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <h4 className="text-[13.5px] font-semibold text-[var(--foreground)] leading-tight">
-                    发现新版本
-                  </h4>
-                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold font-mono bg-blue-500/10 text-blue-600 dark:text-blue-400 leading-none">
-                    v{cleanTarget}
-                  </span>
-                </div>
+                <h4 className="text-[13.5px] font-semibold text-[var(--foreground)] leading-tight">
+                  发现新版本
+                </h4>
                 <div className="flex items-center gap-1.5 mt-1 text-[11px] text-[var(--color-muted)] font-mono">
-                  {cleanCurrent && (
+                  {cleanCurrent ? (
                     <>
                       <span>v{cleanCurrent}</span>
                       <ArrowRight className="w-2.5 h-2.5 opacity-60" />
-                      <span className="text-[var(--foreground)]/80 font-medium">v{cleanTarget}</span>
+                      <span className="text-blue-600 dark:text-blue-400 font-semibold">v{cleanTarget}</span>
                     </>
+                  ) : (
+                    <span className="text-blue-600 dark:text-blue-400 font-semibold">v{cleanTarget}</span>
                   )}
                   {releaseDate && (
                     <>
-                      {cleanCurrent && <span className="opacity-40 font-sans">·</span>}
+                      <span className="opacity-40 font-sans">·</span>
                       <span className="font-sans">{releaseDate}</span>
                     </>
                   )}
@@ -169,7 +169,7 @@ export function UpdateNotifier() {
             releaseUrl={releaseUrl}
             isExpanded={isExpanded}
             onToggleExpand={() => setIsExpanded((v) => !v)}
-            collapsedMaxHeightClass="max-h-[70px]"
+            collapsedMaxHeightClass="max-h-[82px]"
             expandedMaxHeightClass="max-h-[320px]"
             className="mb-3"
           />
@@ -196,7 +196,7 @@ export function UpdateNotifier() {
             <div className="space-y-1.5 pt-0.5">
               <div className="w-full bg-black/[0.06] dark:bg-white/[0.1] rounded-full h-1.5 overflow-hidden">
                 <div
-                  className="h-full bg-gradient-to-r from-blue-500 to-cyan-500 rounded-full transition-all duration-300"
+                  className="h-full bg-blue-500 rounded-full transition-all duration-300"
                   style={{ width: `${progress}%` }}
                 />
               </div>

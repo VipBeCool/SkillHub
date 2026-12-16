@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen, emit, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { HardDrive, Settings, Search, Plus, RefreshCw, ChevronRight, ChevronDown, X, LayoutGrid, Rows3, Grip, List, Sparkles, Globe, FolderX, FolderSearch, Trash2, Info, Folder, FolderPlus, Copy, Link as LinkIcon, Check, Minus, Download, FileArchive, MessageSquareQuote, Store, FileCode, CheckSquare, Star, Clock, Tag, ExternalLink, Users, SlidersHorizontal, Edit2, PanelLeftClose, PanelLeftOpen, Trophy, FolderGit2, PackageCheck } from "lucide-react";
+import { HardDrive, Settings, Search, Plus, RefreshCw, ChevronRight, ChevronDown, ChevronUp, X, LayoutGrid, Rows3, Grip, List, Sparkles, Globe, FolderX, FolderSearch, Trash2, Info, Folder, FolderPlus, Copy, Link as LinkIcon, Check, Minus, Download, FileArchive, MessageSquareQuote, Store, FileCode, CheckSquare, Star, Clock, Tag, Users, SlidersHorizontal, Edit2, PanelLeftClose, PanelLeftOpen, Trophy, FolderGit2, PackageCheck } from "lucide-react";
 import { open } from '@tauri-apps/plugin-dialog';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { AddRepositoryDialog } from "./components/library/AddRepositoryDialog";
@@ -16,7 +16,7 @@ import { PromptPreviewModal } from "./components/skill/PromptPreviewModal";
 import { GlobalSettingsModal } from "./components/ui/GlobalSettingsModal";
 import { ConfirmDialog } from './components/ui/ConfirmDialog';
 import { UnderConstructionModal } from "./components/ui/UnderConstructionModal";
-import { SearchModal } from "./components/search/SearchModal";
+import { SearchModal, GithubIcon } from "./components/search/SearchModal";
 import { RepoCard } from "./components/skill/RepoCard";
 import { SkillCard } from "./components/skill/SkillCard";
 import { CategorizedView } from "./components/skill/CategorizedView";
@@ -557,15 +557,20 @@ function App() {
         return;
       }
 
+      // 隐藏边栏边缘悬停热区宽度（与主内容区左右 24px 留白一致，避开 macOS 窗口缩放边缘）
+      const LEFT_PEEK_TRIGGER_PX = 24;
+      const RIGHT_PEEK_TRIGGER_PX = 24;
+      const targetEl = e.target as HTMLElement | null;
+
       // 左侧边栏隐藏时的悬停滑出与移出收起
       if (!isLeftSidebarOpen) {
         if (!isLeftPeekOpen) {
-          if (e.clientX <= 10 && e.clientY >= 44) {
+          if (e.clientX <= LEFT_PEEK_TRIGGER_PX && e.clientY >= 44) {
             if (leftPeekOpenTimerRef.current === null) {
               leftPeekOpenTimerRef.current = window.setTimeout(() => {
                 leftPeekOpenTimerRef.current = null;
                 setIsLeftPeekOpen(true);
-              }, 140);
+              }, 110);
             }
           } else {
             clearTimer(leftPeekOpenTimerRef);
@@ -578,7 +583,7 @@ function App() {
           const hasLeftKeepOpen = Boolean(
             document.querySelector('[data-peek-keep-open="left"], [data-peek-keep-open="both"]')
           );
-          const insideLeftZone = e.clientX <= effectiveLeftWidth + 16 && e.clientY >= 36;
+          const insideLeftZone = e.clientX <= effectiveLeftWidth + 24 && e.clientY >= 36;
 
           if (insideLeftZone || hasLeftKeepOpen || isEditingInsideLeft) {
             clearTimer(leftPeekCloseTimerRef);
@@ -591,15 +596,16 @@ function App() {
         }
       }
 
-      // 右侧检查器隐藏时的悬停滑出与移出收起（仅技能与提示词模块启用）
+      // 右侧检查器隐藏时的悬停滑出与移出收起（仅技能与提示词模块启用；悬停大纲导航时不误触）
       if (hasRightSidebar && !isInspectorOpen) {
         if (!isRightPeekOpen) {
-          if (window.innerWidth - e.clientX <= 10 && e.clientY >= 44) {
+          const isOverTocNav = Boolean(targetEl?.closest('[data-toc-nav="true"]'));
+          if (window.innerWidth - e.clientX <= RIGHT_PEEK_TRIGGER_PX && e.clientY >= 44 && !isOverTocNav) {
             if (rightPeekOpenTimerRef.current === null) {
               rightPeekOpenTimerRef.current = window.setTimeout(() => {
                 rightPeekOpenTimerRef.current = null;
                 setIsRightPeekOpen(true);
-              }, 160);
+              }, 120);
             }
           } else {
             clearTimer(rightPeekOpenTimerRef);
@@ -612,7 +618,7 @@ function App() {
           const hasRightKeepOpen = Boolean(
             document.querySelector('[data-peek-keep-open="right"], [data-peek-keep-open="both"]')
           );
-          const insideRightZone = e.clientX >= window.innerWidth - effectiveRightWidth - 16 && e.clientY >= 36;
+          const insideRightZone = e.clientX >= window.innerWidth - effectiveRightWidth - 24 && e.clientY >= 36;
 
           if (insideRightZone || hasRightKeepOpen || isEditingInsideRight) {
             clearTimer(rightPeekCloseTimerRef);
@@ -1279,11 +1285,17 @@ function App() {
 
   // 执行将技能安装到特定仓库目录
   const executeInstallSkill = async (resource: ResourceItem, targetDir: SourceDirectory) => {
-    const repoName = resource.name;
-    const targetPath = `${targetDir.path}/${repoName}`.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
-    setCloningRepos(prev => [...prev, { path: targetPath, name: repoName }]);
-    showToast(`正在安装「${resource.displayName}」...`);
+    let targetPath = '';
     try {
+      const folderName = await invoke<string>('resolve_github_clone_target', {
+        url: resource.repoUrl,
+        workspaceDir: targetDir.path,
+        repoName: resource.name,
+        sourceDirId: targetDir.id,
+      });
+      targetPath = `${targetDir.path}/${folderName}`.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+      setCloningRepos(prev => [...prev, { path: targetPath, name: folderName }]);
+      showToast(`正在安装「${resource.displayName}」...`);
       await invoke('import_github_skills_to_workspace', {
         url: resource.repoUrl,
         targetDir: targetPath,
@@ -1294,8 +1306,10 @@ function App() {
       showToast(`「${resource.displayName}」安装成功`, 'success');
       await fetchData();
     } catch (err) {
-      setCloningRepos(prev => prev.filter(r => r.path !== targetPath));
-      setInspectingCloneRepo(prev => prev?.path === targetPath ? null : prev);
+      if (targetPath) {
+        setCloningRepos(prev => prev.filter(r => r.path !== targetPath));
+        setInspectingCloneRepo(prev => prev?.path === targetPath ? null : prev);
+      }
       showToast(String(err), 'error');
       throw err;
     }
@@ -1328,14 +1342,15 @@ function App() {
     setInstallingRemoteKeys(prev => new Set(prev).add(key));
     try {
       if (target.installMode === 'repo') {
-        const baseName = target.repo;
-        const guessPath = `${targetDir.path}/${baseName}`.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
-        const hasNameCollision = groupedRepos.some(
-          r => r.path.replace(/\\/g, '/') === guessPath
-        );
-        const folderName = hasNameCollision ? `${target.owner}-${baseName}` : baseName;
-        const targetPath = `${targetDir.path}/${folderName}`.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
         const repoUrl = target.repoUrl || `https://${target.host || 'github.com'}/${target.owner}/${target.repo}`;
+        // 统一优先按纯仓库名落盘，仅在跨仓库重名时自动递增 -1 / -2 后缀
+        const folderName = await invoke<string>('resolve_github_clone_target', {
+          url: repoUrl,
+          workspaceDir: targetDir.path,
+          repoName: target.repo,
+          sourceDirId: targetDir.id,
+        });
+        const targetPath = `${targetDir.path}/${folderName}`.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
 
         setCloningRepos(prev => [...prev, { path: targetPath, name: folderName }]);
         if (!silentSuccess) {
@@ -2644,25 +2659,23 @@ function App() {
     const isSingleOnline = isSingle && repo.source_type === 'online';
 
     return [
-      {
-        id: 'open_current_tab', label: isMulti ? `无法批量打开` : isSingleOnline ? `打开链接` : isSingle ? `查看文档` : `打开`, icon: <ChevronRight size={14} />, onClick: () => {
-          if (!isMulti) {
-            if (isSingle && singleSkill) {
-              if (isSingleOnline) {
-                const url = singleSkill.online_url || singleSkill.local_path;
-                import('@tauri-apps/plugin-opener').then(m => m.openUrl(url).catch(console.error));
-              } else {
-                navigateTo('skill-detail', singleSkill.name, { ...currentTab?.context, skillId: singleSkill.id }, 'FileText');
-              }
+      ...(!isMulti ? [{
+        id: 'open_current_tab', label: isSingleOnline ? `打开链接` : isSingle ? `查看文档` : `打开`, icon: <ChevronRight size={14} />, onClick: () => {
+          if (isSingle && singleSkill) {
+            if (isSingleOnline) {
+              const url = singleSkill.online_url || singleSkill.local_path;
+              import('@tauri-apps/plugin-opener').then(m => m.openUrl(url).catch(console.error));
             } else {
-              setSelectedRepoId(repo.id);
-              setInspectorSelectedType('repo');
-              setSelectedRepoIds(new Set([repo.id]));
-              setSelectedSkillIds(new Set());
+              navigateTo('skill-detail', singleSkill.name, { ...currentTab?.context, skillId: singleSkill.id }, 'FileText');
             }
+          } else {
+            setSelectedRepoId(repo.id);
+            setInspectorSelectedType('repo');
+            setSelectedRepoIds(new Set([repo.id]));
+            setSelectedSkillIds(new Set());
           }
         }
-      },
+      }] : []),
       {
         id: 'open_new_tab', label: isMulti ? `在 ${targetRepos.length} 个新标签页中打开` : `在新标签页中打开`, icon: <Plus size={14} />, onClick: () => {
           targetRepos.forEach(r => {
@@ -2688,11 +2701,11 @@ function App() {
       ...(storeRes ? [{
         id: 'view_in_store',
         label: '在资源社区中查看',
-        icon: <Globe size={14} />,
+        icon: <Store size={14} />,
         onClick: () => handleViewInStore(storeRes)
       }] : []),
       ...(!isSingleOnline ? [{
-        id: 'open_folder', label: isMulti ? `在${fileManagerName}中打开` : `在${fileManagerName}中打开`, icon: <Folder size={14} />, onClick: () => {
+        id: 'open_folder', label: `在${fileManagerName}中打开`, icon: <Folder size={14} />, onClick: () => {
           targetRepos.forEach(r => invoke('open_local_folder', { path: r.path }).catch(console.error));
         }
       }] : []),
@@ -2702,7 +2715,7 @@ function App() {
           showToast(isMulti ? '多个路径已复制' : isSingleOnline ? '链接已复制' : '路径已复制');
         }
       },
-      { id: 'sep_repo_tag', label: '', separator: true },
+      { id: 'sep_repo_organize', label: '', separator: true },
       ...(() => {
         const allStarred = targetRepos.length > 0 && targetRepos.every(isRepoItemStarred);
         return [{
@@ -2713,7 +2726,6 @@ function App() {
         }];
       })(),
       buildRepoTagSubmenu(targetRepos),
-      { id: 'sep1', label: '', separator: true },
       {
         id: 'sync_to_agent',
         label: isMulti ? `将 ${targetRepos.length} 个仓库同步至 Agent` : '同步至 Agent',
@@ -2774,7 +2786,8 @@ function App() {
               }
             ]
       },
-      { id: 'sep2', label: '', separator: true },
+      { id: 'sep_repo_manage', label: '', separator: true },
+      { id: 'update', label: isMulti ? `批量更新仓库` : '更新仓库', icon: <RefreshCw size={14} />, onClick: (e?: any) => handleUpdateRepos(e || ({ stopPropagation: () => { } } as any), targetRepos) },
       {
         id: 'export',
         label: '导出',
@@ -2851,9 +2864,7 @@ function App() {
           }
         ]
       },
-      { id: 'sep3', label: '', separator: true },
-      { id: 'update', label: isMulti ? `批量更新仓库` : '更新仓库', icon: <RefreshCw size={14} />, onClick: (e?: any) => handleUpdateRepos(e || ({ stopPropagation: () => { } } as any), targetRepos) },
-      { id: 'sep4', label: '', separator: true },
+      { id: 'sep_repo_danger', label: '', separator: true },
       { id: 'delete', label: isMulti ? `批量删除` : '删除', icon: <Trash2 size={14} />, danger: true, onClick: (e?: any) => handleDeleteRepos(e || ({ stopPropagation: () => { } } as any), targetRepos) },
     ];
   }, [agents, syncRecords, selectedRepoIds, filteredGroupedRepos, waitConfirm, handleViewInStore, buildRepoTagSubmenu, handleSetReposFavoriteBatch, repoFavoriteVersion]);
@@ -2882,20 +2893,34 @@ function App() {
     const storeRes = !isMulti ? findStoreResourceForSkill(skill, registryData.resources as ResourceItem[], baseScopedRepos) : undefined;
 
     return [
-      { id: 'open_in_current_tab', label: isMulti ? `无法批量打开` : '打开', icon: <ChevronRight size={14} />, onClick: () => { if (!isMulti) { navigateTo('skill-detail', skill.name, { ...currentTab?.context, skillId: skill.id }, 'FileText'); } } },
-      { id: 'view_doc_new_tab', label: isMulti ? `无法批量在新标签页打开` : '在新标签页打开', icon: <ExternalLink size={14} />, onClick: () => { if (!isMulti) { openTab('skill-detail', skill.name, { ...currentTab?.context, skillId: skill.id }, 'FileText'); } } },
+      ...(!isMulti ? [{
+        id: 'view_doc',
+        label: '查看文档',
+        icon: <ChevronRight size={14} />,
+        onClick: () => { navigateTo('skill-detail', skill.name, { ...currentTab?.context, skillId: skill.id }, 'FileText'); }
+      }] : []),
+      {
+        id: 'view_doc_new_tab',
+        label: isMulti ? `在 ${targetSkills.length} 个新标签页中打开` : '在新标签页中打开',
+        icon: <Plus size={14} />,
+        onClick: () => {
+          targetSkills.forEach(s => {
+            openTab('skill-detail', s.name, { ...currentTab?.context, skillId: s.id }, 'FileText');
+          });
+        }
+      },
+      ...(!isMulti ? [{
+        id: 'generate_prompt',
+        label: '智能引用提示词',
+        icon: <Sparkles size={14} />,
+        onClick: () => handleGeneratePrompt(skill)
+      }] : []),
       ...(storeRes ? [{
         id: 'view_in_store',
         label: '在资源社区中查看',
-        icon: <Globe size={14} />,
+        icon: <Store size={14} />,
         onClick: () => handleViewInStore(storeRes)
       }] : []),
-      { id: 'view_doc', label: isMulti ? `无法批量查看文档` : '查看文档', icon: <Search size={14} />, onClick: () => { if (!isMulti) { navigateTo('skill-detail', skill.name, { ...currentTab?.context, skillId: skill.id }, 'FileText'); } } },
-      {
-        id: 'generate_prompt', label: isMulti ? `无法批量生成提示词` : '智能引用提示词', icon: <Sparkles size={14} />, onClick: () => {
-          if (!isMulti) handleGeneratePrompt(skill);
-        }
-      },
       {
         id: 'open_default', label: `用默认应用打开`, icon: <Folder size={14} />, onClick: () => {
           targetSkills.forEach(s => invoke('open_local_folder', { path: s.local_path }).catch(console.error));
@@ -2923,7 +2948,7 @@ function App() {
           showToast(isMulti ? '多个路径已复制' : '路径已复制');
         }
       },
-      { id: 'sep_skill_tag', label: '', separator: true },
+      { id: 'sep_skill_organize', label: '', separator: true },
       {
         id: 'favorite',
         label: isMulti ? (targetSkills.every(s => s.is_favorite) ? '批量取消星标' : '批量星标') : (skill.is_favorite ? '取消星标' : '星标'),
@@ -2931,7 +2956,6 @@ function App() {
         onClick: () => handleSetSkillsFavoriteBatch(targetSkills.map(s => s.id), !targetSkills.every(s => s.is_favorite)),
       },
       buildSkillTagSubmenu(targetSkills),
-      { id: 'sep1', label: '', separator: true },
       {
         id: 'sync_to_agent',
         label: isMulti ? `将 ${targetSkills.length} 个技能同步至 Agent` : '同步至 Agent',
@@ -3046,7 +3070,6 @@ function App() {
           }
         }
       },
-      { separator: true, id: 's2', label: '' },
       {
         id: 'reveal-workspace',
         label: `在${fileManagerName}中显示技能库`,
@@ -3378,23 +3401,23 @@ function App() {
     return <>{wsLabel}{countBadge}</>;
   };
 
-  const isLeftVisible = isLeftSidebarOpen || isLeftPeekOpen;
   const isLeftPeeking = !isLeftSidebarOpen && isLeftPeekOpen;
-  const isRightVisible = hasRightSidebar && (isInspectorOpen || isRightPeekOpen);
   const isRightPeeking = hasRightSidebar && !isInspectorOpen && isRightPeekOpen;
 
   return (
     <div className="flex h-screen w-full bg-[var(--color-background)] text-[var(--foreground)] overflow-hidden font-sans relative">
 
-      {isLeftVisible && (
-        <div
-          style={{ width: effectiveLeftWidth }}
-          className={
-            isLeftPeeking
-              ? 'fixed left-0 top-[44px] bottom-3 z-[60] flex flex-col text-[13px] rounded-r-xl border border-l-0 border-black/[0.1] bg-[#FAFAFC]/96 backdrop-blur-2xl shadow-[0_18px_48px_rgba(0,0,0,0.16)] animate-in fade-in slide-in-from-left-4 duration-150 sidebar-container'
-              : 'bg-transparent flex flex-col h-full shrink-0 relative z-20 text-[13px] border-r border-[var(--color-border)] sidebar-container'
-          }
-        >
+      <div
+        style={{ width: effectiveLeftWidth }}
+        aria-hidden={!isLeftSidebarOpen && !isLeftPeekOpen}
+        className={
+          isLeftSidebarOpen
+            ? 'bg-transparent flex flex-col h-full shrink-0 relative z-20 text-[13px] border-r border-[var(--color-border)] sidebar-container'
+            : `fixed left-0 top-[44px] bottom-3 z-[60] flex flex-col text-[13px] rounded-r-xl border border-l-0 border-black/[0.1] bg-[#FAFAFC]/96 backdrop-blur-2xl shadow-[0_18px_48px_rgba(0,0,0,0.16)] sidebar-container sidebar-peek-panel ${
+                isLeftPeeking ? 'sidebar-peek-open' : 'sidebar-peek-left-closed'
+              }`
+        }
+      >
           {/* Notion 风格可拖拽调整宽度 + 点击切换显示/锁定打开的右边缘分割线 */}
           <SidebarResizeHandle
             side="left"
@@ -3413,7 +3436,7 @@ function App() {
           />
 
           {/* 顶部栏：固定态保留 macOS 红绿灯占位与拖拽区；临时滑出态位于顶栏下方，展示紧凑锁定打开按钮 */}
-          {isLeftPeeking ? (
+          {!isLeftSidebarOpen ? (
             <div className="h-8 w-full shrink-0 flex items-center justify-end px-2.5 pt-1">
               <Tooltip content="锁定打开侧边栏 (⌘\)" side="bottom">
                 <button
@@ -3606,12 +3629,12 @@ function App() {
                             >
                               {isSkillTagsExpanded ? (
                                 <>
-                                  <ChevronDown className="w-3 h-3" />
+                                  <ChevronUp className="w-3 h-3" />
                                   <span>收起标签</span>
                                 </>
                               ) : (
                                 <>
-                                  <ChevronRight className="w-3 h-3" />
+                                  <ChevronDown className="w-3 h-3" />
                                   <span>显示全部 ({skillTagStats.length})</span>
                                 </>
                               )}
@@ -3652,9 +3675,7 @@ function App() {
                         }`}
                       onClick={() => handleSidebarNav('skill-home', '技能库', { filter: 'github', repoId: undefined }, 'Github')}
                     >
-                      <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.24c3-.3 6-1.5 6-6.76a5.5 5.5 0 0 0-1.5-3.8 5.1 5.1 0 0 0-.1-3.8s-1.2-.4-3.9 1.4a13.4 13.4 0 0 0-7 0C6.3 2.4 5.1 2.8 5.1 2.8a5.1 5.1 0 0 0-.1 3.8 5.5 5.5 0 0 0-1.5 3.8c0 5.2 3 6.4 6 6.76a4.8 4.8 0 0 0-1 3.24v4" />
-                      </svg>
+                      <GithubIcon className="w-4 h-4 shrink-0" />
                       <span>Github技能</span>
                     </button>
                     <button
@@ -3846,7 +3867,6 @@ function App() {
             </div>
           </div>
         </div>
-      )}
 
       <div className="flex-1 flex flex-row h-full min-w-0 bg-[var(--color-background)] relative">
         <div className="flex-1 flex flex-col min-w-0 h-full relative">
@@ -3877,6 +3897,7 @@ function App() {
             {currentTabModule === 'skills' ? (
               currentTab?.type === 'skill-detail' && currentTab.context.skillId ? (
                 <SkillDetailPage
+                  key={currentTab.context.skillId}
                   skillId={currentTab.context.skillId}
                   onGeneratePrompt={handleGeneratePrompt}
                   onFavoriteChange={(skillId, isFavorite) => applySkillsFavoriteState([skillId], isFavorite)}
@@ -4225,9 +4246,7 @@ function App() {
                                 onClick={() => openAddDialog("github")}
                                 className="flex items-center px-4 py-1.5 bg-white border border-[var(--color-border)] rounded-lg hover:border-[var(--color-primary)] hover:shadow-sm transition-all group"
                               >
-                                <svg className="w-4 h-4 text-[var(--color-muted)] group-hover:text-[var(--color-primary)] transition-colors mr-2.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                  <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.24c3-.3 6-1.5 6-6.76a5.5 5.5 0 0 0-1.5-3.8 5.1 5.1 0 0 0-.1-3.8s-1.2-.4-3.9 1.4a13.4 13.4 0 0 0-7 0C6.3 2.4 5.1 2.8 5.1 2.8a5.1 5.1 0 0 0-.1 3.8 5.5 5.5 0 0 0-1.5 3.8c0 5.2 3 6.4 6 6.76a4.8 4.8 0 0 0-1 3.24v4" />
-                                </svg>
+                                <GithubIcon className="w-4 h-4 text-[var(--color-muted)] group-hover:text-[var(--color-primary)] transition-colors mr-2.5" />
                                 <span className="text-[13px] font-medium text-[var(--foreground)] group-hover:text-[var(--color-primary)] transition-colors">克隆 GitHub 库</span>
                               </button>
 
@@ -4640,6 +4659,7 @@ function App() {
                   {currentTab?.type === 'prompt-detail' && (
                     <div className="absolute inset-0 z-10 bg-[var(--color-background)]">
                       <PromptDetailPage
+                        key={currentTab.context?.promptId || currentTab.id}
                         promptId={currentTab.context?.promptId}
                         isEditingInit={currentTab.context?.isEditing}
                         onSaveSuccess={() => {
@@ -4675,7 +4695,7 @@ function App() {
                       }}
                       onToggleInspector={() => setIsInspectorOpen(!isInspectorOpen)}
                       onOpenInspector={() => setIsInspectorOpen(true)}
-                      isInspectorPeek={isRightPeeking}
+                      isInspectorPeek={!isInspectorOpen}
                       onOpenPromptDetail={(title, promptId, isEditing, newTab) => {
                         if (newTab) {
                           openTab('prompt-detail', title, { promptId, isEditing }, 'FileText');
@@ -4920,18 +4940,21 @@ function App() {
           </div>
         </div>
 
-        {/* 全局右侧检查器统一外壳（同时承接技能检查器与提示词检查器 Portal，支持缩放与隐藏悬停滑出） */}
+        {/* 全局右侧检查器统一外壳（同时承接技能检查器与提示词检查器 Portal，支持缩放与隐藏悬停平滑滑入/滑出） */}
         <div
-          style={isRightVisible ? { width: effectiveRightWidth } : undefined}
+          style={hasRightSidebar ? { width: effectiveRightWidth } : undefined}
+          aria-hidden={!hasRightSidebar || (!isInspectorOpen && !isRightPeekOpen)}
           className={
-            !isRightVisible
+            !hasRightSidebar
               ? 'hidden'
-              : isRightPeeking
-                ? 'fixed right-0 top-[44px] bottom-3 z-[60] flex flex-col rounded-l-xl border border-r-0 border-black/[0.1] bg-[#FAFAFC]/96 backdrop-blur-2xl shadow-[0_18px_48px_rgba(0,0,0,0.16)] animate-in fade-in slide-in-from-right-4 duration-150 right-sidebar-shell'
-                : 'relative z-20 h-full shrink-0 border-l border-[var(--color-border)] bg-transparent flex flex-col right-sidebar-shell'
+              : isInspectorOpen
+                ? 'relative z-20 h-full shrink-0 border-l border-[var(--color-border)] bg-transparent flex flex-col right-sidebar-shell'
+                : `fixed right-0 top-[44px] bottom-3 z-[60] flex flex-col rounded-l-xl border border-r-0 border-black/[0.1] bg-[#FAFAFC]/96 backdrop-blur-2xl shadow-[0_18px_48px_rgba(0,0,0,0.16)] right-sidebar-shell sidebar-peek-panel ${
+                    isRightPeeking ? 'sidebar-peek-open' : 'sidebar-peek-right-closed'
+                  }`
           }
         >
-          {isRightVisible && (
+          {hasRightSidebar && (
             <SidebarResizeHandle
               side="right"
               isPinned={isInspectorOpen}
@@ -4970,8 +4993,8 @@ function App() {
                 onRefreshData={fetchData}
                 onUpdateRepos={handleUpdateRepos}
                 onDeleteRepos={(e, r) => handleDeleteRepos(e as any, r)}
-                isOpen={isRightVisible}
-                isPeek={isRightPeeking}
+                isOpen={hasRightSidebar}
+                isPeek={!isInspectorOpen}
                 onToggle={() => setIsInspectorOpen(!isInspectorOpen)}
                 onGeneratePrompt={handleGeneratePrompt}
                 onViewInStore={handleViewInStore}
@@ -4996,7 +5019,7 @@ function App() {
           <div
             id="global-inspector-slot"
             className="w-full h-full bg-transparent flex flex-col min-h-0"
-            style={{ display: currentTabModule === 'prompts' && isRightVisible ? 'flex' : 'none' }}
+            style={{ display: currentTabModule === 'prompts' && hasRightSidebar ? 'flex' : 'none' }}
           />
         </div>
       </div>
@@ -5035,6 +5058,7 @@ function App() {
         isOpen={isAddDialogOpen}
         onClose={() => { setIsAddDialogOpen(false); setAddDialogTab(null); }}
         onSuccess={fetchData}
+        onOpenResourceHub={() => handleSwitchModule('resources')}
         onCloningStart={(path, name) => setCloningRepos(prev => [...prev, { path, name }])}
         onCloningSuccess={(path) => { setCloningRepos(prev => prev.filter(r => r.path !== path)); }}
         onCloningError={(path, err) => { setCloningRepos(prev => prev.filter(r => r.path !== path)); if (err) showToast(`克隆失败: ${err}`, 'error'); }}

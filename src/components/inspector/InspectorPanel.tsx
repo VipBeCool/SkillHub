@@ -4,12 +4,13 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { open } from '@tauri-apps/plugin-dialog';
 import { 
-  Folder, Copy, Globe,
+  Folder, Copy, Globe, Store,
   FileText, FileCode, Package, ChevronRight, Loader2, PanelRightClose, PanelRightOpen, Plus,
   Layers, RefreshCw, Trash2, Download, FileArchive, Sparkles, X, ExternalLink,
   Tag, SlidersHorizontal, Star
 } from 'lucide-react';
 import { Tooltip } from '../ui/Tooltip';
+import { GithubIcon } from '../search/SearchModal';
 import { ExpandableDescription } from './ExpandableDescription';
 import { DynamicIcon } from "../ui/DynamicIcon";
 import { parseIconConfig } from "../../lib/iconTypes";
@@ -1466,7 +1467,7 @@ export function InspectorPanel({
                         }}
                         className="p-1 rounded hover:bg-black/5 text-[var(--color-muted)] hover:text-[#0066FF] transition-colors shrink-0"
                       >
-                        <ExternalLink size={12} />
+                        <GithubIcon className="w-3 h-3" />
                       </button>
                     </Tooltip>
                   )}
@@ -1479,7 +1480,7 @@ export function InspectorPanel({
                           onClick={() => onViewInStore?.(storeRes)}
                           className="p-1 rounded hover:bg-black/5 text-[var(--color-muted)] hover:text-[#0066FF] transition-colors shrink-0"
                         >
-                          <Globe size={12} />
+                          <Store size={12} />
                         </button>
                       </Tooltip>
                     );
@@ -1763,7 +1764,7 @@ export function InspectorPanel({
                         }}
                         className="p-1 rounded hover:bg-black/5 text-[var(--color-muted)] hover:text-[#0066FF] transition-colors shrink-0"
                       >
-                        <ExternalLink size={12} />
+                        <GithubIcon className="w-3 h-3" />
                       </button>
                     </Tooltip>
                   )}
@@ -1776,7 +1777,7 @@ export function InspectorPanel({
                           onClick={() => onViewInStore?.(storeRes)}
                           className="p-1 rounded hover:bg-black/5 text-[var(--color-muted)] hover:text-[#0066FF] transition-colors shrink-0"
                         >
-                          <Globe size={12} />
+                          <Store size={12} />
                         </button>
                       </Tooltip>
                     );
@@ -2146,7 +2147,7 @@ export function InspectorPanel({
                       }}
                       className="p-1 rounded hover:bg-black/5 text-[var(--color-muted)] hover:text-[#0066FF] transition-colors shrink-0"
                     >
-                      <ExternalLink size={12} />
+                      <GithubIcon className="w-3 h-3" />
                     </button>
                   </Tooltip>
                 )}
@@ -2159,7 +2160,7 @@ export function InspectorPanel({
                         onClick={() => onViewInStore?.(storeRes)}
                         className="p-1 rounded hover:bg-black/5 text-[var(--color-muted)] hover:text-[#0066FF] transition-colors shrink-0"
                       >
-                        <Globe size={12} />
+                        <Store size={12} />
                       </button>
                     </Tooltip>
                   );

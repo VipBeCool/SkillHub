@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import {
@@ -28,7 +29,7 @@ interface RepoManagerDrawerProps {
 }
 
 /**
- * 右侧滑出抽屉：管理技能仓库源与多站点只读访问令牌
+ * 居中弹窗：管理技能仓库源与多站点只读访问令牌
  */
 export function RepoManagerDrawer({
   isOpen,
@@ -61,6 +62,18 @@ export function RepoManagerDrawer({
       loadTokens();
     }
   }, [isOpen, loadTokens]);
+
+  // 支持按 Esc 快捷关闭弹窗
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -160,16 +173,19 @@ export function RepoManagerDrawer({
 
   const hasLegacyGithubToken = !!getGitHubToken() && !tokens.some(t => t.host === 'github.com');
 
-  return (
-    <div className="fixed inset-0 z-[75] flex justify-end">
-      {/* 半透明遮罩 */}
+  return createPortal(
+    <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4">
+      {/* 半透明磨砂遮罩 */}
       <div
-        className="absolute inset-0 bg-black/20 backdrop-blur-[2px] animate-in fade-in duration-150"
+        className="absolute inset-0 modal-backdrop transition-opacity"
         onClick={onClose}
       />
 
-      {/* 右侧抽屉面板 */}
-      <div className="relative w-full max-w-[440px] h-full bg-white shadow-2xl border-l border-black/10 flex flex-col animate-in slide-in-from-right duration-200">
+      {/* 居中弹窗面板 */}
+      <div
+        className="relative modal-glass rounded-2xl w-full max-w-[520px] max-h-[85vh] overflow-hidden flex flex-col animate-in zoom-in-95 fade-in duration-200 text-[var(--foreground)]"
+        onClick={e => e.stopPropagation()}
+      >
         {/* 头部 */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--color-border)]/70 shrink-0">
           <div className="flex items-center gap-2">
@@ -195,7 +211,7 @@ export function RepoManagerDrawer({
         </div>
 
         {/* 滚动内容体 */}
-        <div className="flex-1 overflow-y-auto hover-scroll p-5 space-y-6">
+        <div className="flex-1 min-h-0 overflow-y-auto hover-scroll p-5 space-y-6">
           {/* 1. 添加技能仓库 */}
           <section className="space-y-3">
             <h3 className="text-[12px] font-semibold text-[var(--foreground)]">添加技能仓库</h3>
@@ -435,6 +451,7 @@ export function RepoManagerDrawer({
           </section>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

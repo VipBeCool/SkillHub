@@ -13,6 +13,7 @@ const TRACKED_PREFERENCE_KEYS = [
   STORAGE_KEY_DEFAULT_INSTALL_DIR,
   "skillhub_selected_workspace",
   "skillhub_view_mode",
+  "skillhub_prompt_view_mode",
   "skillhub_left_sidebar_open",
   "skillhub_left_sidebar_width",
   "skillhub_right_sidebar_open",

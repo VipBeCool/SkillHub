@@ -8,7 +8,6 @@ import {
   X,
   Download,
   RefreshCw,
-  ExternalLink,
   Calendar,
   ArrowRight,
   AlertCircle,
@@ -18,6 +17,7 @@ import {
   Maximize2,
 } from 'lucide-react';
 import logo from '../../assets/logo.png';
+import { GithubIcon } from '../search/SearchModal';
 
 const REPO_RELEASES_URL = 'https://github.com/VipBeCool/SkillHub/releases';
 
@@ -216,10 +216,10 @@ export function ReleaseNotesView({
         <button
           type="button"
           onClick={() => openUrl(releaseUrl).catch(console.error)}
-          className="inline-flex items-center gap-1 text-[11.5px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer font-medium"
+          className="inline-flex items-center gap-1.5 text-[11.5px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer font-medium"
         >
+          <GithubIcon className="w-3.5 h-3.5" />
           <span>前往 GitHub Release 查看详情</span>
-          <ExternalLink className="w-3 h-3" />
         </button>
       </div>
     );
@@ -338,7 +338,7 @@ export function CollapsibleChangelogBox({
 
   return (
     <div
-      className={`rounded-xl bg-black/[0.025] dark:bg-white/[0.03] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden ${className}`}
+      className={`shrink-0 rounded-xl bg-black/[0.025] dark:bg-white/[0.03] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden ${className}`}
     >
       {/* 卡片顶栏：标题 + 展开/收起按钮 + 独立大窗入口 */}
       <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-black/[0.04] dark:border-white/[0.05] bg-black/[0.015] dark:bg-white/[0.015]">
@@ -401,18 +401,6 @@ export function CollapsibleChangelogBox({
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-7 bg-gradient-to-t from-[#f8f8f9] via-[#f8f8f9]/85 to-transparent dark:from-[#222224] dark:via-[#222224]/85" />
         )}
       </div>
-
-      {/* 收起态底部的快捷展开条 */}
-      {!isExpanded && canToggle && (
-        <button
-          type="button"
-          onClick={onToggleExpand}
-          className="w-full py-1 border-t border-black/[0.04] dark:border-white/[0.05] text-[10.5px] font-medium text-[var(--color-muted)] hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-500/[0.04] transition-colors flex items-center justify-center gap-1 cursor-pointer"
-        >
-          <span>点击展开全部更新内容</span>
-          <ChevronDown className="w-3 h-3" />
-        </button>
-      )}
 
       {footerSlot}
     </div>
@@ -491,16 +479,17 @@ export function UpdateChangelogModal({
                 <h3 className="text-[16px] font-bold tracking-tight text-[var(--foreground)]">
                   发现新版本 SkillHub
                 </h3>
-                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-500/10 text-blue-600 dark:text-blue-400 font-mono">
-                  v{cleanTarget}
-                </span>
               </div>
               <div className="flex items-center gap-2 mt-1 text-[11.5px] text-[var(--color-muted)] flex-wrap">
-                {cleanCurrent && cleanCurrent !== '...' && (
+                {cleanCurrent && cleanCurrent !== '...' ? (
                   <span className="inline-flex items-center gap-1 font-mono">
                     <span>v{cleanCurrent}</span>
                     <ArrowRight className="w-3 h-3 opacity-60" />
-                    <span className="text-[var(--foreground)] font-medium">v{cleanTarget}</span>
+                    <span className="text-blue-600 dark:text-blue-400 font-semibold">v{cleanTarget}</span>
+                  </span>
+                ) : (
+                  <span className="font-mono text-blue-600 dark:text-blue-400 font-semibold">
+                    v{cleanTarget}
                   </span>
                 )}
                 {releaseDate && (
@@ -558,7 +547,7 @@ export function UpdateChangelogModal({
               </div>
               <div className="w-full bg-black/[0.06] dark:bg-white/[0.1] rounded-full h-2 overflow-hidden">
                 <div
-                  className="h-full bg-gradient-to-r from-blue-500 to-cyan-500 rounded-full transition-all duration-300"
+                  className="h-full bg-blue-500 rounded-full transition-all duration-300"
                   style={{ width: `${progress}%` }}
                 />
               </div>
@@ -585,9 +574,9 @@ export function UpdateChangelogModal({
                 <button
                   type="button"
                   onClick={() => openUrl(releaseUrl).catch(console.error)}
-                  className="inline-flex items-center gap-1 text-[12px] text-[var(--color-muted)] hover:text-[var(--foreground)] transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1.5 text-[12px] text-[var(--color-muted)] hover:text-[var(--foreground)] transition-colors cursor-pointer"
                 >
-                  <ExternalLink className="w-3.5 h-3.5" />
+                  <GithubIcon className="w-3.5 h-3.5" />
                   <span>GitHub Release</span>
                 </button>
 
