@@ -85,18 +85,21 @@ Go beyond static prompt lists with 4 live open-source prompt ecosystems integrat
 
 ### Part 2: File-Manager Feel & Long-Doc Reading
 
-#### 4. Multi-Tab Workspace & Layered Skill Overview
+#### 4. Multi-Tab Workspace, Multi-View Switching & Resizable Sidebars
 
-Work across browser-style tabs (`Cmd/Ctrl + T` to open, `Cmd/Ctrl + W` to close, back/forward history, and automatic session restore)—keep your Skill Library, a Skill Package interior, the Resource Hub, and Prompts open side by side. SkillHub automatically separates multi-skill **Skill Packages** from standalone **Skills**, with category/grid views and one-click sub-skill expansion.
+Work across browser-style tabs (`Cmd/Ctrl + T` to open, `Cmd/Ctrl + W` to close, back/forward history, and automatic session restore)—keep your Skill Library, a Skill Package interior, the Resource Hub, and Prompts open side by side. SkillHub automatically separates multi-skill **Skill Packages** from standalone **Skills**, lets you switch freely between **Grouped**, **Grid**, and **List** views (with compact single-row descriptions, synced Agent icons, and sources), expands sub-skills smoothly even in large packs, and features resizable sidebars that collapse cleanly and peek on edge hover.
 
 <img src="docs/screenshots/多选项卡首页.png" width="800" alt="Multi-tab workspace and layered skill overview" />
 
-#### 5. Desktop File-Manager Interactions: Drag, Box-Select, Native Context Menus & Batch Actions
+<img src="docs/screenshots/技能列表视图.png" width="800" alt="Compact skill list view and inspector panel" />
+
+#### 5. Desktop File-Manager Interactions: Drag, Box-Select, Context Menus & Auto Folder Sync
 
 Every interaction is crafted to feel as natural as macOS Finder or Windows File Explorer:
 
 - **Drag to Import & Organize**: Drag local skill folders straight onto the window to import; reorder and organize libraries and prompt groups via drag-and-drop in the sidebar.
-- **Marquee Box Selection & Batch Actions**: Drag across empty canvas space to multi-select cards (`Shift` for range select, `Cmd/Ctrl` for toggle select), then batch star, tag, update, export as folder/ZIP, or delete.
+- **Zero-Network Folder Sync**: Adding, editing, or deleting skill folders directly in Finder or File Explorer is automatically detected and reflected in both the main window and the tray panel—no manual refresh or network needed.
+- **Marquee Box Selection & Batch Actions**: Drag across empty canvas space to multi-select cards (`Shift` for range select, `Cmd/Ctrl` for toggle select), then batch star, tag, update, copy skill folder paths, export as folder/ZIP, or delete.
 - **Full Native Context Menus**: Right-click any card, skill package, or sidebar item to open, edit, rename, tag, sync to AI agents, pull updates, or reveal in Finder/Explorer.
 
 <table>
@@ -144,21 +147,23 @@ Long `SKILL.md` guides automatically get a right-hand table of contents that tra
 
 ### Part 3: Multi-Agent Sync, Instant Access & Local-First Safety
 
-#### 10. Symlink Agent Sync & Structured Reference Prompts
+#### 10. Symlink Sync for 29 AI Agents & Structured Reference Prompts
 
-- **Real-Time Symlink Mounting**: One-click presets for Cursor, Claude Code, Windsurf, Antigravity, Codex, and more—sync or unsync via the context menu or inspector without duplicating files.
-- **Smart Reference Prompt Builder**: Generate a ready-to-paste instruction block containing the skill's file structure and execution rules so any AI chat follows it faithfully.
+- **Real-Time Symlink Mounting**: Built-in presets for **29 popular AI coding tools** (Claude Code, Codex, Cursor, Antigravity, Kiro, Gemini CLI, Windsurf, Trae, and more) with brand icons, automatic local client detection, custom directories, folder shortcuts, and non-destructive enable/disable toggles—sync once without duplicating files on disk, and edits take effect everywhere immediately.
+- **Smart Reference Prompt Builder**: Generate a ready-to-paste, read-only instruction block containing the skill's folder layout and execution rules (`Enter` to copy & close) so any AI chat follows it faithfully.
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/安装技能到Agent.png" alt="One-click symlink sync to AI Agents" /></td>
-    <td width="50%"><img src="docs/screenshots/智能引用提示词.png" alt="Structured reference prompt generator" /></td>
+    <td width="50%"><img src="docs/screenshots/Agent同步管理.png" alt="AI Agent sync manager and per-client toggles" /></td>
+    <td width="50%"><img src="docs/screenshots/Agent预设接入.png" alt="29 built-in AI Agent presets with local auto-detection" /></td>
   </tr>
 </table>
 
+<img src="docs/screenshots/智能引用提示词.png" width="800" alt="Structured reference prompt generator" />
+
 #### 11. Menu Bar / System Tray Quick Panel & `Cmd/Ctrl + K` Global Search
 
-- **Floating Tray Launcher**: Click the macOS menu bar or Windows system tray icon to fuzzy-search your active library's packages, skills, and prompts, copy `@skill-name` references or prompt content in one click, and auto-dismiss when returning to your editor.
+- **Floating Tray Launcher**: Click the macOS menu bar or Windows system tray icon to stay synced in real time with the main window, fuzzy-search packages, skills, and prompts, copy **skill folder paths**, smart references, or prompt content in one click, and auto-dismiss when returning to your editor.
 - **Cross-Source Global Search**: Press `Cmd/Ctrl + K` to search local libraries, prompts, curated collections, subscribed repos, and GitHub repositories. Add a read-only personal GitHub Token (no scopes required) via the search modal or settings to unlock GitHub's 5,000 req/hr quota.
 
 <img src="docs/screenshots/快捷访问面板.png" width="800" alt="Menu bar and system tray quick access panel" />
@@ -172,10 +177,10 @@ Long `SKILL.md` guides automatically get a right-hand table of contents that tra
 
 #### 12. Local-First SQLite, ZIP Backups & Network Resilience
 
-- **Local Storage & Safe Migration**: All indexes, prompts, and settings stay local in SQLite. Export a full ZIP backup anytime and restore on another machine—SkillHub automatically snapshots your current state before importing.
+- **Local Storage & Complete Migration**: All indexes, prompts, package/skill stars & tags, pinned tag metadata, agent configs, subscribed repos, and layout preferences can be exported as a compact ZIP archive (excluding local skill files on disk), with an optional **"Include access tokens"** toggle to balance privacy when sharing and convenience when migrating machines. Before restoring, preview version and item counts, auto-snapshot current data, migrate older backups automatically, and realign local agent symlinks on disk.
 - **Resilient Connectivity & Quiet Background**: Git clones, leaderboards, prompt feeds, and in-app updates automatically fall back across system proxy, direct connection, and mirrors. Launch at login silently to the tray, with background auto-sync turned off by default to avoid unwanted proxy/VPN traffic.
 
-<img src="docs/screenshots/数据备份导入导出.png" width="800" alt="Local data ZIP backup and restore settings" />
+<img src="docs/screenshots/数据备份恢复预览.png" width="800" alt="ZIP backup options and pre-restore summary preview" />
 
 ---
 
@@ -186,14 +191,14 @@ Long `SKILL.md` guides automatically get a right-hand table of contents that tra
 | **Resource Hub** | Discover / Leaderboards / Repos / Directory | 6 daily live leaderboards, hot-updatable curated packs, custom Git repo subscriptions, `skills.sh` + GitHub search |
 | **Precision Install** | `SKILL.md` preview & unified updates | Live preview and translation before install; sub-skill extraction and standalone Git clones managed together under Installed |
 | **Prompt Catalog** | 4 open-source prompt ecosystems | AiShort, prompts.chat, Fabric, and LangGPT with bilingual views, chunked translation, variable detection, and one-click save |
-| **Desktop UX** | File-manager interactions | Drag-and-drop import & grouping, marquee multi-select batch actions, native context menus, Spacebar Quick Look, and multi-tabs |
+| **Desktop UX** | Multi-views & file-manager feel | Grouped/grid/list views, resizable peeking sidebars, drag import, folder change auto-sync, Quick Look |
 | **Two-Tier Org** | Independent stars & Tag Manager | Separate stars and tags for packages, sub-skills, and prompts; pin frequent tags, inspect counts, rename, merge, and clean up |
 | **Multi-Source** | Local / GitHub / Online links | Link local folders, drag-and-drop imports, async Git clones with streaming logs, or bookmark web URLs |
 | **Long Docs** | Outline TOC & 3-engine translation | Auto-generated heading TOC with scroll spy; self-healing translation with bilingual toggle |
 | **Prompt Library** | Workflow groups & dual-view editor | Group by workflow, tag autocomplete, formatted/raw view switch, and Markdown / JSON / TXT export |
-| **Agent Sync** | Symlink mounting & reference builder | Presets for major AI coding tools with real-time symlink sync and structured reference prompt generation |
-| **Quick Access** | Tray panel & `Cmd/Ctrl + K` | Instant search & copy from the system tray; cross-source global search with optional read-only GitHub PAT |
-| **Local & Safe** | SQLite, ZIP backup & traffic control | Local-first storage with pre-restore snapshots, mirror fallback, silent auto-start, and opt-in background sync |
+| **Agent Sync** | 29 presets & symlink mounting | Built-in presets with local detection & toggles, zero-duplication symlink sync, smart reference builder |
+| **Quick Access** | Tray panel & `Cmd/Ctrl + K` | Real-time tray sync & folder path copy; cross-source global search with optional read-only GitHub PAT |
+| **Local & Safe** | SQLite, ZIP backup & traffic control | Local storage, opt-in token backup, restore summary preview, symlink realignment, opt-in background sync |
 
 ---
 
